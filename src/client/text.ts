@@ -45,10 +45,15 @@ export function paragraphsOf(text: string): string[] {
 }
 
 /**
- * 去掉会干扰阅读/翻译的 Markdown 标记：粗体、斜体、删除线、标题井号、
- * 行首列表符号换成圆点。围栏代码块不处理。
+ * 去掉会干扰阅读/翻译的 Markdown 标记：粗体、删除线、标题井号、
+ * 行首列表符号换成圆点。
+ *
+ * 严格保护代码：
+ * - 围栏代码块整体原样返回（不改动里面的 `# 注释`、`__init__`、`- flag`）；
+ * - 普通段落里的行内代码（`` `...` ``）原样保护，避免 `` `__init__` `` / `` `**kwargs` `` 被剥皮。
  */
 export function normalizeMarkdownLite(text: string): string {
+  if (text.trimStart().startsWith('```')) return text.trim()
   return text
     .split('\n')
     .map((line) => {
@@ -56,13 +61,63 @@ export function normalizeMarkdownLite(text: string): string {
       value = value.replace(/^#{1,6}\s+/, '')
       value = value.replace(/^\s*>+\s?/, '')
       value = value.replace(/^(\s*)[-*+]\s+/, '$1• ')
-      value = value.replace(/\*\*([^*]+)\*\*/g, '$1')
-      value = value.replace(/__([^_]+)__/g, '$1')
-      value = value.replace(/~~([^~]+)~~/g, '$1')
-      return value
+      // 按行内反引号拆分：偶数段是普通文本（去强调标记），奇数段是行内代码（原样不动）。
+      const parts = value.split(/(`[^`\n]+`)/g)
+      return parts
+        .map((part, index) => {
+          if (index % 2 === 1) return part
+          return part
+            .replace(/\*\*([^*]+)\*\*/g, '$1')
+            .replace(/__([^_]+)__/g, '$1')
+            .replace(/~~([^~]+)~~/g, '$1')
+        })
+        .join('')
     })
     .join('\n')
     .trim()
+}
+
+/**
+ * 判断一段文本（剥离代码/路径/URL 后）是否已经明确属于目标语言，
+ * 避免“中文思考翻成中文”白白唤醒本地模型或消耗会话 API 额度。
+ *
+ * 只对字形无歧义的非拉丁文字做保守判定（zh-Hans / ja / ko / ru / ar），
+ * 绝不对拉丁语系之间（en/fr/de/es）做猜测，保证零误跳过。
+ */
+export function isAlreadyInTargetLanguage(text: string, target: string): boolean {
+  const normalizedTarget = target.trim().toLowerCase()
+  if (normalizedTarget === '') return false
+  const natural = splitForTranslation(text)
+    .filter((span) => span.translate)
+    .map((span) => span.text)
+    .join(' ')
+  if (natural.trim() === '') return false
+
+  const cjk = (natural.match(/\p{Script=Han}/gu) ?? []).length
+  const kana = (natural.match(/[\p{Script=Hiragana}\p{Script=Katakana}]/gu) ?? []).length
+  const hangul = (natural.match(/\p{Script=Hangul}/gu) ?? []).length
+  const cyrillic = (natural.match(/\p{Script=Cyrillic}/gu) ?? []).length
+  const arabic = (natural.match(/\p{Script=Arabic}/gu) ?? []).length
+  const latin = (natural.match(/\p{Script=Latin}/gu) ?? []).length
+  const total = cjk + kana + hangul + cyrillic + arabic + latin
+  if (total < 2) return false
+
+  if (normalizedTarget === 'zh-hans' || normalizedTarget === 'zh' || normalizedTarget === 'zh-cn') {
+    return kana === 0 && hangul === 0 && cjk / total >= 0.65
+  }
+  if (normalizedTarget === 'ja') {
+    return kana >= 2 && (kana + cjk) / total >= 0.6
+  }
+  if (normalizedTarget === 'ko') {
+    return hangul >= 2 && hangul / total >= 0.5
+  }
+  if (normalizedTarget === 'ru') {
+    return cyrillic >= 3 && cyrillic / total >= 0.7
+  }
+  if (normalizedTarget === 'ar') {
+    return arabic >= 3 && arabic / total >= 0.7
+  }
+  return false
 }
 
 /** 这段文本是否只由技术片段组成（没有自然语言要翻）。 */

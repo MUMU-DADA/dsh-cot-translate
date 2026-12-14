@@ -9,12 +9,17 @@
  * - 日志只记 provider、段数、字符数与耗时，**绝不记原文**（ADR-007）。
  */
 
-import type { ProviderState, TranslateResponse } from '../shared'
+import type { ProviderState, TranslateFailureCode, TranslateResponse } from '../shared'
 import { LruCache, NegativeCache, cacheKey } from './cache'
 import type { CotConfig } from './config'
 import type { PersistentCache } from './persistent-cache'
 import type { FetchLike, TranslateContext, TranslateProvider } from './providers'
-import { createGoogleProvider, createLlamaCppProvider, createOllamaProvider } from './providers'
+import {
+  ProviderError,
+  createGoogleProvider,
+  createLlamaCppProvider,
+  createOllamaProvider,
+} from './providers'
 import type { RuntimeDeps } from './runtime'
 
 /** 探测 provider 可用性时给的短超时。 */
@@ -36,9 +41,11 @@ export interface TranslatorDeps {
   persistent?: PersistentCache
 }
 
-/** 单个 provider 一次请求的超时信号（Node 18+ 自带 AbortSignal.timeout）。 */
-function timeoutSignal(ms: number): AbortSignal {
-  return AbortSignal.timeout(ms)
+/** 单个 provider 一次请求的超时信号，可与调用方取消信号组合。 */
+function timeoutSignal(ms: number, external?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(ms)
+  if (external === undefined) return timeout
+  return AbortSignal.any([timeout, external])
 }
 
 /** 翻译编排器：一个插件实例一个。 */
@@ -112,8 +119,11 @@ export class Translator {
 
   /** 当前生效的 provider 列表（按 chain 顺序，跳过被禁用的）。 */
   providers(): TranslateProvider[] {
+    const onIdleStop = () => {
+      this.log?.('[cotx] local llama-server idle timeout -> stopped to release memory')
+    }
     const all: Record<string, TranslateProvider> = {
-      llamacpp: createLlamaCppProvider(this.config.llamacpp, this.localRuntime),
+      llamacpp: createLlamaCppProvider(this.config.llamacpp, this.localRuntime, onIdleStop),
       ollama: createOllamaProvider(this.config.ollama, this.localRuntime),
       google: createGoogleProvider(this.config.google),
     }
@@ -129,19 +139,20 @@ export class Translator {
     return selected
   }
 
-  /**
-   * 翻译一批自然语言片段。
-   * @param segments - 已剔除代码/路径/URL 的片段（client 半负责剔除）。
-   * @param target - 目标语言；省略则用配置值。
-   * @param context - 附加上下文（如当前会话 id，供“用对话模型翻译”档使用）。
-   */
+  private lastFailureCode: TranslateFailureCode | undefined
+
+  /** 翻译编排器入口。 */
   async translate(
     segments: readonly string[],
     target = this.config.target,
     context?: TranslateContext,
   ): Promise<TranslateResponse> {
     if (!this.config.enabled || segments.length === 0) {
-      return { translations: segments.map(() => ''), provider: '' }
+      return {
+        translations: segments.map(() => ''),
+        provider: '',
+        ...(!this.config.enabled ? { errorCode: 'disabled' as const } : {}),
+      }
     }
     // 空的目标语言会拼出 "Translate into ."，兜底到配置值（再由 provider 决定）。
     const effectiveTarget = target.trim() === '' ? this.config.target : target
@@ -149,6 +160,7 @@ export class Translator {
     const results: string[] = segments.map(() => '')
     const misses: Array<{ index: number; key: string; text: string }> = []
     let cached = 0
+    let negativeHits = 0
 
     for (let index = 0; index < segments.length; index += 1) {
       const text = segments[index]
@@ -159,7 +171,10 @@ export class Translator {
         cached += 1
         continue
       }
-      if (this.negative.has(key)) continue
+      if (context?.force !== true && this.negative.has(key)) {
+        negativeHits += 1
+        continue
+      }
       // 第二层：磁盘缓存（只存译文，原文只做哈希键）。
       const disk = this.persistent?.get(effectiveTarget, text)
       if (disk !== undefined) {
@@ -172,19 +187,38 @@ export class Translator {
     }
 
     if (misses.length === 0) {
-      return { translations: results, provider: cached > 0 ? 'cache' : '' }
+      return {
+        translations: results,
+        provider: cached > 0 ? 'cache' : '',
+        ...(cached === 0 && negativeHits > 0 && this.lastFailureCode !== undefined
+          ? { errorCode: this.lastFailureCode }
+          : {}),
+      }
     }
 
     const fetchImpl = this.fetchImpl ?? globalThis.fetch
     const chars = misses.reduce((total, miss) => total + miss.text.length, 0)
+    let failureCode: TranslateFailureCode | undefined
+
+    const isAborted = (signal?: AbortSignal): boolean => signal?.aborted === true
 
     for (const provider of this.providers()) {
+      if (isAborted(context?.signal)) {
+        return { translations: results, provider: '' }
+      }
       const startedAt = Date.now()
       try {
+        // 先跑冷启动预热（不计入单次推理超时），避免 1.8B/7B 模型加载吃光推理超时。
+        if (provider.prepare !== undefined) {
+          await provider.prepare(fetchImpl)
+        }
+        if (isAborted(context?.signal)) {
+          return { translations: results, provider: '' }
+        }
         const translated = await provider.translate(
           misses.map((miss) => miss.text),
           effectiveTarget,
-          timeoutSignal(this.config.timeoutMs),
+          timeoutSignal(this.config.timeoutMs, context?.signal),
           fetchImpl,
           context,
         )
@@ -196,12 +230,20 @@ export class Translator {
           this.cache.set(miss.key, translated[offset])
           this.persistent?.set(effectiveTarget, miss.text, translated[offset], provider.id)
         })
+        this.lastFailureCode = undefined
         this.log?.(
           `[cotx] ${provider.id} ok: ${misses.length} seg / ${chars} chars / ${Date.now() - startedAt}ms` +
             ` (cache hits ${cached})`,
         )
         return { translations: results, provider: provider.id }
       } catch (error) {
+        if (isAborted(context?.signal)) {
+          // 调用方主动取消（折叠思考块/切换会话）：直接返回，绝不污染 30 秒负缓存。
+          return { translations: results, provider: '' }
+        }
+        if (error instanceof ProviderError && failureCode === undefined) {
+          failureCode = error.failureCode
+        }
         // 只记类别，绝不记第三方原始错误文本（可能含原文/密钥）。
         this.log?.(
           `[cotx] ${provider.id} failed after ${Date.now() - startedAt}ms: ${errorCategory(error)}` +
@@ -210,9 +252,11 @@ export class Translator {
       }
     }
 
+    const effectiveError: TranslateFailureCode = failureCode ?? 'all-unavailable'
+    this.lastFailureCode = effectiveError
     for (const miss of misses) this.negative.add(miss.key)
-    this.log?.(`[cotx] all providers failed: ${misses.length} seg / ${chars} chars`)
-    return { translations: results, provider: '' }
+    this.log?.(`[cotx] all providers failed: ${misses.length} seg / ${chars} chars (${effectiveError})`)
+    return { translations: results, provider: '', errorCode: effectiveError }
   }
 
   /** provider 链健康状态（不含密钥、不含原文）。 */

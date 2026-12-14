@@ -125,9 +125,10 @@ test('ollama 适配器：请求体、keep_alive 与采样参数', async () => {
   assert.equal(body.stream, false)
   assert.equal(body.keep_alive, '5m')
   assert.equal(body.options.temperature, 0.7)
-  assert.equal(body.messages[0].role, 'system')
+  assert.equal(body.messages.length, 1)
+  assert.equal(body.messages[0].role, 'user')
   assert.match(body.messages[0].content, /Simplified Chinese/)
-  assert.equal(body.messages[1].content, 'Think step one.')
+  assert.ok(body.messages[0].content.includes('Think step one.'))
 })
 
 test('模型自动选择：优先 7B Q4，其次 1.8B，其次其它翻译模型', () => {
@@ -262,9 +263,10 @@ test('llamacpp 适配器：OpenAI 兼容请求与响应', async () => {
   )
   assert.deepEqual(out, ['本地译文'])
   assert.equal(fetchImpl.calls[0].url, 'http://127.0.0.1:8081/v1/chat/completions')
-  assert.equal(body.messages[0].role, 'system')
+  assert.equal(body.messages.length, 1)
+  assert.equal(body.messages[0].role, 'user')
   assert.match(body.messages[0].content, /Simplified Chinese/)
-  assert.equal(body.messages[1].content, 'Check the repo layout.')
+  assert.ok(body.messages[0].content.includes('Check the repo layout.'))
   assert.equal(body.temperature, 0.7)
   assert.equal(body.top_k, 20)
   assert.ok(body.max_tokens >= 128)
@@ -566,14 +568,17 @@ test('设置：归一化坏值回退默认，补丁落盘可读回', withTempHom
   assert.equal(saved.mode, 'auto')
   assert.deepEqual(host.loadSettings(), saved)
 
-  const again = host.patchSettings({ modelId: 'hy-mt2-7b-q4', useSessionModel: true })
+  const again = host.patchSettings({ modelId: 'hy-mt3-7b-q4', useSessionModel: true })
   assert.equal(again.mode, 'auto', '补丁不能丢掉已有字段')
-  assert.equal(again.modelId, 'hy-mt2-7b-q4')
+  assert.equal(again.modelId, 'hy-mt3-7b-q4')
   assert.equal(again.useSessionModel, true)
+  // 旧版 hy-mt2-* id 自动迁移到同规格 Hy-MT3
+  assert.equal(host.normalizeSettings({ modelId: 'hy-mt2-1.8b-q4' }).modelId, 'hy-mt3-1.8b-q4')
+  assert.equal(host.normalizeSettings({ modelId: 'hy-mt2-7b-q4' }).modelId, 'hy-mt3-7b-q4')
 }))
 
 test('模型目录：下载 → 已安装 → 可删除；自带模型不可删', withTempHome(async () => {
-  const preset = host.MODEL_CATALOG.find((model) => model.id === 'hy-mt2-1.8b-q8')
+  const preset = host.MODEL_CATALOG.find((model) => model.id === 'hy-mt3-1.8b-q8')
   assert.ok(preset !== undefined)
 
   const fetched = []
@@ -581,26 +586,26 @@ test('模型目录：下载 → 已安装 → 可删除；自带模型不可删'
     fetched.push(String(url))
     return new Response(Buffer.from('GGUF-FAKE'))
   }
-  await host.downloadModel('hy-mt2-1.8b-q8', fetchImpl)
+  await host.downloadModel('hy-mt3-1.8b-q8', fetchImpl)
   assert.deepEqual(fetched, [preset.url])
 
-  const status = host.listModels().find((model) => model.id === 'hy-mt2-1.8b-q8')
+  const status = host.listModels().find((model) => model.id === 'hy-mt3-1.8b-q8')
   assert.equal(status.installed, true)
   assert.equal(status.bytes, 9)
   // 每个可下载/自带模型都必须带许可证信息（设置页要展示）
   for (const model of host.MODEL_CATALOG) {
     assert.equal(model.license, 'Apache-2.0', `${model.id} 应标注许可证`)
     assert.match(model.copyright, /Tencent/, `${model.id} 应标注版权`)
-    assert.match(model.source, /^tencent\/Hy-MT2/, `${model.id} 应标注来源仓库`)
+    assert.match(model.source, /^tencent\/Hy-MT3/, `${model.id} 应标注来源仓库`)
   }
   assert.equal(status.license, 'Apache-2.0')
-  assert.match(status.source, /Hy-MT2/)
-  assert.equal(host.resolveModelPath('hy-mt2-1.8b-q8'), join(host.managedDir(), preset.file))
-  assert.deepEqual(host.downloadStateOf('hy-mt2-1.8b-q8').phase, 'done')
+  assert.match(status.source, /Hy-MT3/)
+  assert.equal(host.resolveModelPath('hy-mt3-1.8b-q8'), join(host.managedDir(), preset.file))
+  assert.deepEqual(host.downloadStateOf('hy-mt3-1.8b-q8').phase, 'done')
 
-  assert.equal(host.deleteModel('hy-mt2-1.8b-q4'), false, '自带兜底模型不可删除')
-  assert.equal(host.deleteModel('hy-mt2-1.8b-q8'), true)
-  assert.equal(host.listModels().find((model) => model.id === 'hy-mt2-1.8b-q8').installed, false)
+  assert.equal(host.deleteModel('hy-mt3-1.8b-q4'), false, '自带兜底模型不可删除')
+  assert.equal(host.deleteModel('hy-mt3-1.8b-q8'), true)
+  assert.equal(host.listModels().find((model) => model.id === 'hy-mt3-1.8b-q8').installed, false)
 }))
 
 test('Control：设置即时生效（关翻译 / 用会话模型 / 静态 chain 不被覆盖）', withTempHome(async () => {
@@ -870,8 +875,8 @@ test('目标语言未初始化：不拼空提示词（回退 zh-Hans）', withTe
   assert.equal(control.state().settings.target, '', '默认未初始化')
   const result = await control.translate(['hello'])
   assert.deepEqual(result.translations, ['中文译文'])
-  const system = body.messages.find((message) => message.role === 'system').content
-  assert.match(system, /Simplified Chinese/, '空 target 应回退 zh-Hans')
+  const prompt1 = body.messages[0].content
+  assert.match(prompt1, /Simplified Chinese/, '空 target 应回退 zh-Hans')
 
   // 直接给 Translator 传空串也不能拼出空提示词
   const translator = new host.Translator({
@@ -879,8 +884,8 @@ test('目标语言未初始化：不拼空提示词（回退 zh-Hans）', withTe
     fetchImpl,
   })
   await translator.translate(['hello2'], '')
-  const system2 = body.messages.find((message) => message.role === 'system').content
-  assert.match(system2, /Simplified Chinese/)
+  const prompt2 = body.messages[0].content
+  assert.match(prompt2, /Simplified Chinese/)
 }))
 test('i18n：host 只给 key/枚举，展示文案由客户端翻译', withTempHome(async () => {
   // 模型目录带 noteKey（客户端据此本地化）
@@ -1092,3 +1097,682 @@ test('Control.clearCache：同时清掉磁盘与内存缓存', withTempHome(asyn
   assert.equal(afterClear.provider, 'ollama')
   assert.equal(calls, afterFirst + 1)
 }))
+
+test('DSH 0.3+ 路由注册：显式声明 auth=required，且兼容无 requestRejection 的 connection 服务', withTempHome(async () => {
+  const routes = []
+  const ctx = {
+    effect(callback) {
+      callback()
+      return () => {}
+    },
+    webServer: {
+      register: (route) => {
+        routes.push(route)
+        return () => {}
+      },
+    },
+    // DSH 0.3+ HostConnectionService 不再暴露 requestRejection，鉴权由 webserver/authorize 完成。
+    connection: { allowsRemoteAuthorities: false },
+    get: () => undefined,
+  }
+  host.apply(ctx, {})
+  assert.ok(routes.length >= 10, '应注册全部 /_cotx/* 路由')
+  for (const route of routes) {
+    assert.equal(route.auth, 'required', `${route.path} 必须声明 auth: 'required'`)
+  }
+  const stateRoute = routes.find((route) => route.path === '/_cotx/state')
+  const res = fakeResponse()
+  await stateRoute.handler(fakeRequest('GET'), res)
+  assert.equal(res.statusCode, 200)
+}))
+
+test('Control.update({ allowOnline })：切换开关即时重建翻译器并生效', withTempHome(async () => {
+  let calls = 0
+  const control = new host.Control({
+    staticConfig: { chain: ['google'], google: { enabled: true } },
+    fetchImpl: async () => {
+      calls += 1
+      return jsonResponse([[['在线译文', 'hello']]])
+    },
+  })
+
+  const offResult = await control.translate(['hello'])
+  assert.deepEqual(offResult.translations, [''])
+  assert.equal(calls, 0, '默认关闭时不应调用 Google')
+
+  control.update({ allowOnline: true })
+  const onResult = await control.translate(['hello'])
+  assert.deepEqual(onResult.translations, ['在线译文'])
+  assert.equal(onResult.provider, 'google')
+  assert.equal(calls, 1, '开启 allowOnline 后应立即生效，无需重启')
+
+  control.update({ allowOnline: false })
+  control.clearCache()
+  const offAgain = await control.translate(['hello'])
+  assert.deepEqual(offAgain.translations, [''])
+  assert.equal(calls, 1, '重新关闭后不应再调用 Google')
+}))
+
+test('模型下载：默认兜底模型落盘到 managedDir，且拒绝非 GGUF 魔数的坏文件', withTempHome(async () => {
+  // 1) 代理返回 200 HTML 错误页 → 必须拒绝并清理 .part
+  await assert.rejects(
+    host.downloadModel('hy-mt3-1.8b-q4', async () => new Response('<html>502 Bad Gateway</html>')),
+    /not a valid GGUF/,
+  )
+  assert.equal(host.resolveModelPath('hy-mt3-1.8b-q4'), undefined)
+  assert.equal(host.downloadStateOf('hy-mt3-1.8b-q4').phase, 'error')
+
+  // 2) 合法 GGUF → 统一落盘到 ~/.dsh/cot-translate/models（绝不写进 node_modules）
+  await host.downloadModel('hy-mt3-1.8b-q4', async () => new Response(Buffer.from('GGUF\x03\x00\x00\x00')))
+  const resolved = host.resolveModelPath('hy-mt3-1.8b-q4')
+  assert.equal(resolved, join(host.managedDir(), 'Hy-MT3-1.8B-Q4_K_M.gguf'))
+  assert.equal(host.deleteModel('hy-mt3-1.8b-q4'), false, '默认兜底模型仍不可删除')
+}))
+
+test('HF_ENDPOINT 镜像地址解析', () => {
+  const prev = process.env.HF_ENDPOINT
+  try {
+    process.env.HF_ENDPOINT = 'https://hf-mirror.com/'
+    const entry = host.findModel('hy-mt3-1.8b-q4')
+    assert.equal(
+      host.resolveDownloadUrl(entry),
+      'https://hf-mirror.com/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf',
+    )
+  } finally {
+    if (prev === undefined) delete process.env.HF_ENDPOINT
+    else process.env.HF_ENDPOINT = prev
+  }
+})
+
+test('模型回退：未下 1.8B Q4 但已下 Q8 时自动命中并清空负缓存；旧版 Hy-MT2 GGUF 仍兼容', withTempHome(async () => {
+  const control = new host.Control({
+    staticConfig: {
+      chain: ['llamacpp'],
+      google: { enabled: false },
+      llamacpp: { enabled: true, autostart: true, bin: '/nonexistent/llama-server' },
+    },
+    fetchImpl: fakeFetch(() => {
+      throw new Error('ECONNREFUSED')
+    }),
+  })
+  assert.equal(control.state().runtime.modelReady, false)
+  // 若用户目录已有旧版 Hy-MT2 GGUF，尚未下载 Hy-MT3 时可平滑兜底，下完 Hy-MT3 后优先切到 Hy-MT3
+  const { mkdirSync } = await import('node:fs')
+  mkdirSync(host.managedDir(), { recursive: true })
+  writeFileSync(join(host.managedDir(), 'Hy-MT2-1.8B-Q4_K_M.gguf'), Buffer.from('GGUF-LEGACY'))
+  assert.equal(host.defaultModelPath(), join(host.managedDir(), 'Hy-MT2-1.8B-Q4_K_M.gguf'))
+
+  // 下载 Hy-MT3 Q8 后自动选中并优先使用 Hy-MT3
+  const downloadControl = new host.Control({
+    staticConfig: { chain: ['llamacpp'], google: { enabled: false } },
+    fetchImpl: async () => new Response(Buffer.from('GGUF-Q8-DATA')),
+  })
+  await downloadControl.download('hy-mt3-1.8b-q8')
+  const state = downloadControl.state()
+  assert.equal(state.runtime.modelReady, true)
+  assert.equal(state.settings.modelId, 'hy-mt3-1.8b-q8')
+  assert.equal(state.runtime.activeModelId, 'hy-mt3-1.8b-q8')
+  assert.equal(host.defaultModelPath(), join(host.managedDir(), 'Hy-MT3-1.8B-Q8_0.gguf'))
+}))
+
+test('llama-install：跳过无资产 release，按平台/架构精准选包并完整安装', withTempHome(async () => {
+  host.resetRuntimeInstallState()
+  const releases = [
+    { tag_name: 'v1.1.1', draft: false, assets: [] },
+    {
+      tag_name: 'b13267',
+      draft: true,
+      assets: [{ name: 'llama-b13267-bin-macos-arm64.tar.gz', browser_download_url: 'https://example/draft.tgz', size: 10 }],
+    },
+    {
+      tag_name: 'b13265',
+      draft: false,
+      assets: [
+        { name: 'llama-b13265-bin-macos-arm64.tar.gz', browser_download_url: 'https://example/mac.tgz', size: 17000000 },
+        { name: 'llama-b13265-bin-win-cpu-x64.zip', browser_download_url: 'https://example/win-cpu.zip', size: 26000000 },
+        { name: 'llama-b13265-bin-win-vulkan-x64.zip', browser_download_url: 'https://example/win-vk.zip', size: 29000000 },
+        { name: 'llama-b13265-bin-ubuntu-x64.tar.gz', browser_download_url: 'https://example/linux.tgz', size: 23000000 },
+      ],
+    },
+  ]
+
+  assert.equal(host.selectReleaseAsset(releases, 'darwin', 'arm64')?.name, 'llama-b13265-bin-macos-arm64.tar.gz')
+  assert.equal(host.selectReleaseAsset(releases, 'win32', 'x64')?.name, 'llama-b13265-bin-win-vulkan-x64.zip')
+  assert.equal(host.selectReleaseAsset(releases, 'linux', 'x64')?.name, 'llama-b13265-bin-ubuntu-x64.tar.gz')
+
+  let beforeReplaceCalled = 0
+  const installedPath = await host.installLlamaRuntime({
+    osPlatform: 'darwin',
+    osArch: 'arm64',
+    fetchImpl: async (url) => {
+      if (String(url).includes('releases')) return jsonResponse(releases)
+      return new Response(Buffer.from('FAKE-TGZ-CONTENT'))
+    },
+    extract: async (_archive, destDir) => {
+      const nested = join(destDir, 'llama-b13265', 'bin')
+      const { mkdirSync } = await import('node:fs')
+      mkdirSync(nested, { recursive: true })
+      writeFileSync(join(nested, 'llama-server'), '#!/bin/sh\necho ok\n', 'utf8')
+      writeFileSync(join(nested, 'libllama.dylib'), 'fake-lib', 'utf8')
+    },
+    onBeforeReplace: () => {
+      beforeReplaceCalled += 1
+    },
+  })
+
+  assert.equal(beforeReplaceCalled, 1)
+  assert.equal(installedPath, host.managedLlamaServerBin('darwin'))
+  assert.equal(host.runtimeInstallState().phase, 'done')
+  assert.equal(host.runtimeInstallState().version, 'b13265')
+  // 同目录动态库也一并保留
+  assert.ok(readFileSync(join(host.managedRuntimeDir(), 'libllama.dylib'), 'utf8') === 'fake-lib')
+}))
+
+test('ensureLocalServer：子进程提前退出时立刻失败并记录诊断原因，不傻等 waitMs', async () => {
+  let sleepCalls = 0
+  let exited = false
+  const result = await host.ensureLocalServer({
+    baseURL: 'http://127.0.0.1:29988',
+    probePath: '/health',
+    fetchImpl: fakeFetch(() => {
+      throw new Error('ECONNREFUSED')
+    }),
+    plan: () => ({ bin: 'fake-llama-server', args: [] }),
+    deps: {
+      launch: () => {
+        exited = true
+        return {
+          pid: 999999,
+          exitReason: () => (exited ? 'exit code 1: failed to load model' : undefined),
+        }
+      },
+      sleep: async () => {
+        sleepCalls += 1
+      },
+      waitMs: 30_000,
+    },
+  })
+  assert.equal(result.started, true)
+  assert.equal(result.ready, false)
+  assert.match(result.error, /failed to load model/)
+  assert.equal(sleepCalls, 0, '提前退出必须立刻返回，不应空等轮询')
+  assert.match(host.lastLocalServerError('http://127.0.0.1:29988') ?? '', /failed to load model/)
+})
+
+test('probePort：将 llama-server 加载模型时的 503 Loading model 识别为己方服务', async () => {
+  const srv = createServer((_req, res) => {
+    res.writeHead(503, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { code: 503, message: 'Loading model' } }))
+  })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  const port = srv.address().port
+  try {
+    const status = await host.probePort(port)
+    assert.deepEqual(status, { free: false, ours: true })
+  } finally {
+    srv.close()
+  }
+})
+
+test('冷启动预热不计入推理超时 + 缺失模型报精确 errorCode + force 绕过负缓存', withTempHome(async () => {
+  // 1) 缺失模型时直接返回 missing-model（不是模糊的 all-unavailable）
+  const binFile = join(process.env.COTX_HOME, 'fake-llama-server')
+  writeFileSync(binFile, '#!/bin/sh\n', 'utf8')
+  const missingModelControl = new host.Control({
+    staticConfig: {
+      chain: ['llamacpp'],
+      google: { enabled: false },
+      llamacpp: { enabled: true, bin: binFile, autostart: true },
+    },
+    fetchImpl: fakeFetch(() => {
+      throw new Error('ECONNREFUSED')
+    }),
+  })
+  const first = await missingModelControl.translate(['hello'])
+  assert.equal(first.provider, '')
+  assert.equal(first.errorCode, 'missing-model')
+  const selftest = await missingModelControl.selftest()
+  assert.equal(selftest.ok, false)
+  assert.equal(selftest.errorCode, 'missing-model')
+
+  // 2) force: true 可绕过 30 秒负缓存
+  let attempt = 0
+  const retryTranslator = new host.Translator({
+    config: host.normalizeConfig({
+      chain: ['ollama'],
+      google: { enabled: false },
+      ollama: { enabled: true, model: 'm', autostart: false },
+      negativeTtlMs: 60_000,
+    }),
+    fetchImpl: fakeFetch(() => {
+      attempt += 1
+      if (attempt === 1) throw new Error('offline')
+      return jsonResponse(OLLAMA_OK)
+    }),
+  })
+  const failed = await retryTranslator.translate(['retry-me'])
+  assert.equal(failed.provider, '')
+  // 普通重调仍命中负缓存
+  const stillCached = await retryTranslator.translate(['retry-me'])
+  assert.equal(stillCached.provider, '')
+  assert.equal(attempt, 1)
+  // force: true 立即绕过负缓存并成功
+  const forced = await retryTranslator.translate(['retry-me'], 'zh-Hans', { force: true })
+  assert.equal(forced.provider, 'ollama')
+  assert.deepEqual(forced.translations, ['中文译文'])
+  assert.equal(attempt, 2)
+}))
+
+test('Control.setup：全新环境一键并行安装运行时与默认模型，并开放 setup/runtime 路由', withTempHome(async () => {
+  host.resetRuntimeInstallState()
+  const releases = [
+    {
+      tag_name: 'b13267',
+      draft: false,
+      assets: [
+        { name: 'llama-b13267-bin-macos-arm64.tar.gz', browser_download_url: 'https://example/mac.tgz', size: 10 },
+      ],
+    },
+  ]
+  const control = new host.Control({
+    staticConfig: { chain: ['llamacpp'], google: { enabled: false } },
+    fetchImpl: async (url) => {
+      if (String(url).includes('releases')) return jsonResponse(releases)
+      if (String(url).endsWith('.gguf')) return new Response(Buffer.from('GGUF-DEFAULT-MODEL'))
+      return new Response(Buffer.from('FAKE-ARCHIVE'))
+    },
+    runtimeInstallDeps: {
+      osPlatform: 'darwin',
+      osArch: 'arm64',
+      extract: async (_archive, destDir) => {
+        const { mkdirSync } = await import('node:fs')
+        mkdirSync(destDir, { recursive: true })
+        writeFileSync(join(destDir, 'llama-server'), '#!/bin/sh\n', 'utf8')
+      },
+    },
+  })
+  // 显式指向一个不存在的路径模拟未安装运行时
+  control.update({ llamaBin: join(process.env.COTX_HOME, 'missing-bin') })
+  assert.equal(control.state().setup.ready, false)
+  assert.deepEqual(control.state().setup.missing, ['runtime', 'model'])
+
+  await control.setup()
+  const readyState = control.state()
+  assert.equal(readyState.setup.ready, true)
+  assert.equal(readyState.runtime.binFound, true)
+  assert.equal(readyState.runtime.modelReady, true)
+  assert.equal(readyState.bundledReady, true)
+
+  // 验证 /_cotx/setup 与 /_cotx/runtime/install 路由注册
+  const routes = []
+  host.registerRoutes({
+    register: (route) => {
+      routes.push(route)
+      return () => {}
+    },
+    facade: control,
+    config: control.configView(),
+    guard: () => false,
+    control,
+  })
+  assert.ok(routes.some((r) => r.path === host.SETUP_PATH && r.auth === 'required'))
+  assert.ok(routes.some((r) => r.path === host.RUNTIME_INSTALL_PATH && r.auth === 'required'))
+  assert.equal(host.parseTranslateBody('{"segments":["hi"],"force":true}').ok, true)
+  assert.equal(host.parseTranslateBody('{"segments":["hi"],"force":"yes"}').ok, false)
+  assert.ok(routes.some((r) => r.path === host.STOP_PATH && r.auth === 'required'))
+}))
+
+test('闲置自动卸载：翻译完成后超时自动停掉托管进程并释放内存，下次请求自动唤醒；在飞期间绝不误杀', async () => {
+  const baseURL = 'http://127.0.0.1:29966'
+  let launches = 0
+  let stops = 0
+  let running = false
+  let idleLogs = 0
+
+  const fetchImpl = fakeFetch((url) => {
+    if (url.endsWith('/health')) {
+      return running ? jsonResponse({ status: 'ok' }) : jsonResponse({}, 503)
+    }
+    return jsonResponse({ choices: [{ message: { content: '译文' } }] })
+  })
+
+  const config = host.normalizeConfig({
+    chain: ['llamacpp'],
+    llamacpp: {
+      baseURL,
+      bin: 'fake-llama-server',
+      modelPath: 'fake-model.gguf',
+      idleUnloadMs: 40,
+      parallel: 2,
+      autostart: true,
+    },
+  })
+  const launchedArgs = []
+  const translator = new host.Translator({
+    config,
+    fetchImpl,
+    log: (msg) => {
+      if (msg.includes('idle timeout')) idleLogs += 1
+    },
+    localRuntime: {
+      launch: (_bin, args) => {
+        launches += 1
+        launchedArgs.push(args.join(' '))
+        running = true
+        return {
+          pid: 50000 + launches,
+          stop: () => {
+            stops += 1
+            running = false
+          },
+        }
+      },
+      sleep: async () => {},
+      waitMs: 1000,
+    },
+  })
+
+  // 1) 首次翻译：拉起服务，参数带 -np 2 与 -c 2048
+  const first = await translator.translate(['first idle test'])
+  assert.equal(first.provider, 'llamacpp')
+  assert.equal(launches, 1)
+  assert.match(launchedArgs[0], /-np 2/)
+  assert.match(launchedArgs[0], /-c 2048/)
+  assert.equal(host.isManagedServerRunning(baseURL), true)
+  assert.ok(host.idleUnloadAt(baseURL) !== undefined, '翻译结束后应已排好闲置卸载定时器')
+
+  // 2) 超过 idleUnloadMs 后自动停止释放内存
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(stops, 1, '闲置超时后应自动调用 stop()')
+  assert.equal(host.isManagedServerRunning(baseURL), false, '卸载后进程状态应变为已休眠')
+  assert.equal(idleLogs, 1)
+
+  // 3) 再次翻译（未命中缓存的新文本）：自动按需重新唤醒
+  const second = await translator.translate(['second wake test'])
+  assert.equal(second.provider, 'llamacpp')
+  assert.equal(launches, 2, '再次需要翻译时应自动重新拉起')
+  assert.equal(host.isManagedServerRunning(baseURL), true)
+
+  // 4) 在飞请求（activeLease > 0）期间即使超过 idleUnloadMs 也绝不能杀掉服务
+  host.beginLocalActivity(baseURL)
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(stops, 1, '有在飞请求时绝不能触发闲置卸载')
+  assert.equal(host.isManagedServerRunning(baseURL), true)
+  host.endLocalActivity(baseURL, 40)
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(stops, 2, '在飞请求结束后重新计时并正常卸载')
+  assert.equal(host.isManagedServerRunning(baseURL), false)
+})
+
+test('Control 生命周期即时释放：禁用翻译 / 切对话模型 / 手动 stop / 插件 dispose 均立刻停服', withTempHome(async () => {
+  const baseURL = 'http://127.0.0.1:29955'
+  let running = false
+  let stops = 0
+  const binFile = join(process.env.COTX_HOME, 'fake-bin')
+  const modelFile = join(host.managedDir(), 'Hy-MT3-1.8B-Q4_K_M.gguf')
+  const { mkdirSync } = await import('node:fs')
+  mkdirSync(host.managedDir(), { recursive: true })
+  writeFileSync(binFile, '#!/bin/sh\n', 'utf8')
+  writeFileSync(modelFile, Buffer.from('GGUF-TEST'))
+
+  const control = new host.Control({
+    staticConfig: { chain: ['llamacpp'], google: { enabled: false } },
+    fetchImpl: fakeFetch((url) =>
+      url.endsWith('/health')
+        ? running
+          ? jsonResponse({ status: 'ok' })
+          : jsonResponse({}, 503)
+        : jsonResponse({ choices: [{ message: { content: '译文' } }] }),
+    ),
+    launchDeps: {
+      launch: () => {
+        running = true
+        return {
+          pid: 60001,
+          stop: () => {
+            stops += 1
+            running = false
+          },
+        }
+      },
+      sleep: async () => {},
+      waitMs: 1000,
+    },
+  })
+  control.update({ localPort: 29955, llamaBin: binFile, idleMinutes: 5 })
+  assert.equal(control.state().settings.idleMinutes, 5)
+  assert.equal(control.state().runtime.managedRunning, false)
+
+  // 1) 翻译唤醒 → managedRunning = true → 手动 stop() 立刻释放
+  await control.translate(['wake-1'])
+  assert.equal(control.state().runtime.managedRunning, true)
+  const stoppedState = control.stop()
+  assert.equal(stoppedState.runtime.managedRunning, false)
+  assert.equal(stops, 1)
+
+  // 2) 唤醒后关闭总开关 → 立刻释放
+  await control.translate(['wake-2'])
+  assert.equal(control.state().runtime.managedRunning, true)
+  control.update({ enabled: false })
+  assert.equal(control.state().runtime.managedRunning, false)
+  assert.equal(stops, 2)
+
+  // 3) 重新开启并唤醒，切到「使用对话 API 模型」→ 立刻释放本地模型
+  control.update({ enabled: true })
+  await control.translate(['wake-3'])
+  assert.equal(control.state().runtime.managedRunning, true)
+  control.update({ useSessionModel: true })
+  assert.equal(control.state().runtime.managedRunning, false)
+  assert.equal(stops, 3)
+
+  // 4) 切回本地并唤醒，插件卸载 dispose() → 立刻释放
+  control.update({ useSessionModel: false })
+  await control.translate(['wake-4'])
+  assert.equal(control.state().runtime.managedRunning, true)
+  control.dispose()
+  assert.equal(control.state().runtime.managedRunning, false)
+  assert.equal(stops, 4)
+
+  // 5) idleMinutes 归一化：0 合法（常驻），负数/超限回退默认 5
+  assert.equal(host.normalizeSettings({ idleMinutes: 0 }).idleMinutes, 0)
+  assert.equal(host.normalizeSettings({ idleMinutes: 10 }).idleMinutes, 10)
+  assert.equal(host.normalizeSettings({ idleMinutes: -1 }).idleMinutes, 5)
+  assert.equal(host.normalizeSettings({ idleMinutes: 999 }).idleMinutes, 5)
+}))
+
+test('推理模型 <think> 标签清洗 + 客户端取消不污染 30s 负缓存', async () => {
+  // 1) provider 应自动剥离 <think>...</think> 前缀，只保留干净译文
+  const thinkFetch = fakeFetch(() =>
+    jsonResponse({
+      choices: [{ message: { content: '<think>\nLet me translate this carefully.\n</think>\n你好世界' } }],
+    }),
+  )
+  const provider = host.createLlamaCppProvider(
+    host.normalizeConfig({ llamacpp: { autostart: false } }).llamacpp,
+  )
+  const cleaned = await provider.translate(['Hello world'], 'zh-Hans', AbortSignal.timeout(1000), thinkFetch)
+  assert.deepEqual(cleaned, ['你好世界'])
+
+  // 2) 调用方主动 abort 不应写入负缓存，下一次正常请求立刻成功
+  let calls = 0
+  const abortableFetch = async (_url, init) => {
+    calls += 1
+    if (calls === 1) {
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      })
+    }
+    return jsonResponse(OLLAMA_OK)
+  }
+  const translator = new host.Translator({
+    config: host.normalizeConfig({
+      chain: ['ollama'],
+      google: { enabled: false },
+      ollama: { enabled: true, model: 'm', autostart: false },
+      negativeTtlMs: 60_000,
+    }),
+    fetchImpl: abortableFetch,
+  })
+  const controller = new AbortController()
+  const pending = translator.translate(['cancel-me'], 'zh-Hans', { signal: controller.signal })
+  controller.abort()
+  const cancelled = await pending
+  assert.equal(cancelled.provider, '')
+
+  // 不传 force，紧接着再试一次：由于没有污染负缓存，应立即命中 ollama 成功
+  const recovered = await translator.translate(['cancel-me'], 'zh-Hans')
+  assert.equal(recovered.provider, 'ollama')
+  assert.deepEqual(recovered.translations, ['中文译文'])
+  assert.equal(calls, 2)
+})
+
+test('模型下载取消：中止传输、清理 .part、状态重置为 idle，且注册 cancel 路由', withTempHome(async () => {
+  const { existsSync } = await import('node:fs')
+  const partFile = join(host.managedDir(), 'Hy-MT3-7B-Q4_K_M.gguf.part')
+  let started
+  const startedPromise = new Promise((resolve) => {
+    started = resolve
+  })
+  const streamFetch = async (_url, init) => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from('GGUF-PARTIAL-DATA'))
+        started()
+        init.signal?.addEventListener('abort', () => {
+          controller.error(new DOMException('Aborted', 'AbortError'))
+        })
+      },
+    })
+    return new Response(stream, { headers: { 'content-length': '1000000' } })
+  }
+
+  const downloadPromise = host.downloadModel('hy-mt3-7b-q4', streamFetch)
+  await startedPromise
+  assert.equal(host.downloadStateOf('hy-mt3-7b-q4').phase, 'downloading')
+  assert.equal(host.cancelModelDownload('hy-mt3-7b-q4'), true)
+  // 取消后立即返回 idle（无需等流关闭），且 promise 优雅结束不抛未捕获异常
+  assert.equal(host.downloadStateOf('hy-mt3-7b-q4').phase, 'idle')
+  await downloadPromise
+  assert.equal(host.downloadStateOf('hy-mt3-7b-q4').phase, 'idle', '取消后状态应保持 idle 而非 error')
+  assert.equal(host.resolveModelPath('hy-mt3-7b-q4'), undefined, '取消后不应落盘目标模型')
+  assert.equal(existsSync(partFile), false, '取消后应清理 .part 临时文件')
+  assert.equal(host.cancelModelDownload('hy-mt3-7b-q4'), false, '无进行中下载时返回 false')
+
+  // 验证 /_cotx/models/cancel 路由已注册且带 auth: required
+  const routes = []
+  const control = new host.Control({
+    staticConfig: { chain: ['llamacpp'], google: { enabled: false } },
+  })
+  host.registerRoutes({
+    register: (route) => {
+      routes.push(route)
+      return () => {}
+    },
+    facade: control,
+    config: control.configView(),
+    guard: () => false,
+    control,
+  })
+  assert.ok(routes.some((route) => route.path === host.MODEL_CANCEL_PATH && route.auth === 'required'))
+}))
+
+test('全场景显卡自适应：按平台/Vulkan 选包 + 设备解析 + -ngl auto/99/0 启动失败自动降级 CPU', async () => {
+  // 1) 按 hasVulkan 自适应挑选 Windows / Linux 安装包
+  const releases = [
+    {
+      tag_name: 'b13300',
+      draft: false,
+      assets: [
+        { name: 'llama-b13300-bin-win-vulkan-x64.zip', browser_download_url: 'https://example/win-vk.zip', size: 10 },
+        { name: 'llama-b13300-bin-win-cpu-x64.zip', browser_download_url: 'https://example/win-cpu.zip', size: 10 },
+        { name: 'llama-b13300-bin-ubuntu-vulkan-x64.tar.gz', browser_download_url: 'https://example/lin-vk.tgz', size: 10 },
+        { name: 'llama-b13300-bin-ubuntu-x64.tar.gz', browser_download_url: 'https://example/lin-cpu.tgz', size: 10 },
+      ],
+    },
+  ]
+  assert.equal(host.selectReleaseAsset(releases, 'win32', 'x64', true)?.name, 'llama-b13300-bin-win-vulkan-x64.zip')
+  assert.equal(host.selectReleaseAsset(releases, 'win32', 'x64', false)?.name, 'llama-b13300-bin-win-cpu-x64.zip')
+  assert.equal(host.selectReleaseAsset(releases, 'linux', 'x64', true)?.name, 'llama-b13300-bin-ubuntu-vulkan-x64.tar.gz')
+  assert.equal(host.selectReleaseAsset(releases, 'linux', 'x64', false)?.name, 'llama-b13300-bin-ubuntu-x64.tar.gz')
+
+  // 2) parseLlamaDevices 解析 Metal / Vulkan / CUDA / ROCm / CPU
+  assert.deepEqual(
+    host.parseLlamaDevices('Available devices:\n  MTL0: Apple M4 Pro (24576 MiB, 24000 MiB free)\n  BLAS: Accelerate (0 MiB, 0 MiB free)\n'),
+    { gpu: true, backend: 'metal', device: 'Apple M4 Pro' },
+  )
+  assert.deepEqual(
+    host.parseLlamaDevices('Available devices:\n  Vulkan0: NVIDIA GeForce RTX 4070 (12282 MiB, 11800 MiB free)\n'),
+    { gpu: true, backend: 'vulkan', device: 'NVIDIA GeForce RTX 4070' },
+  )
+  assert.deepEqual(
+    host.parseLlamaDevices('Available devices:\n  CUDA0: NVIDIA GeForce RTX 4090 (24564 MiB, 24000 MiB free)\n'),
+    { gpu: true, backend: 'cuda', device: 'NVIDIA GeForce RTX 4090' },
+  )
+  assert.deepEqual(
+    host.parseLlamaDevices('Available devices:\n  BLAS: CPU (0 MiB, 0 MiB free)\n'),
+    { gpu: false, backend: 'cpu', device: 'CPU' },
+  )
+  assert.deepEqual(host.parseLlamaDevices(''), { gpu: false, backend: 'unknown', device: '' })
+
+  // 3) 启动阶梯：老版本拒绝 `-ngl auto` → 尝试 `-ngl 99` → 遇显存不足 OOM → 自动降级 `-ngl 0`（CPU）成功！
+  const baseURL = 'http://127.0.0.1:29944'
+  host.clearCpuFallback(baseURL)
+  const attempts = []
+  let ready = false
+  const fetchImpl = fakeFetch((url) => {
+    if (url.endsWith('/health')) {
+      return ready ? jsonResponse({ status: 'ok' }) : jsonResponse({}, 503)
+    }
+    return jsonResponse({ choices: [{ message: { content: '自动降级译文' } }] })
+  })
+  const config = host.normalizeConfig({
+    chain: ['llamacpp'],
+    llamacpp: {
+      baseURL,
+      bin: 'fake-llama-server',
+      modelPath: 'fake-model.gguf',
+      autostart: true,
+      idleUnloadMs: 0,
+    },
+  })
+  assert.equal(config.llamacpp.gpuLayers, 'auto', '默认应使用 -ngl auto 自适应显存')
+
+  const translator = new host.Translator({
+    config,
+    fetchImpl,
+    localRuntime: {
+      launch: (_bin, args) => {
+        const nglIndex = args.indexOf('-ngl')
+        const ngl = nglIndex >= 0 ? args[nglIndex + 1] : ''
+        attempts.push(ngl)
+        if (ngl === 'auto') {
+          return { pid: 70001, exitReason: () => 'exit code 1: error: invalid argument: auto' }
+        }
+        if (ngl === '99') {
+          return { pid: 70002, exitReason: () => 'exit code 1: vk::ErrorOutOfDeviceMemory' }
+        }
+        ready = true
+        return { pid: 70003, stop: () => { ready = false } }
+      },
+      sleep: async () => {},
+      waitMs: 1000,
+    },
+  })
+  try {
+    const out = await translator.translate(['fallback gpu to cpu'])
+    assert.deepEqual(out.translations, ['自动降级译文'])
+    assert.equal(out.provider, 'llamacpp')
+    assert.deepEqual(attempts, ['auto', '99', '0'], '应按 auto → 99 → 0 自动尝试直至成功')
+    assert.equal(host.isCpuFallback(baseURL), true, '降级成功后应记录 CPU 回退状态')
+
+    // 停掉后再次唤醒：已记住 CPU 回退，不再白撞 GPU
+    host.stopLocalServer(baseURL)
+    ready = false
+    attempts.length = 0
+    await translator.translate(['second wake after fallback'])
+    assert.deepEqual(attempts, ['0'], '记住 CPU 回退后再次唤醒应直走 -ngl 0')
+  } finally {
+    host.stopLocalServer(baseURL)
+    host.clearCpuFallback(baseURL)
+  }
+})

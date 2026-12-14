@@ -12,10 +12,13 @@
  * “技术内容，不翻译”（fail-open，原文永远在左栏）。
  */
 
+import type { TranslateFailureCode } from '../shared'
 import type { Translate } from './cordis'
-import { fallbackTranslate } from './locales'
+import { fallbackTranslate, localize } from './locales'
 import { isTechnicalOnly, normalizeMarkdownLite, paragraphsOf, renderSpansInto } from './text'
-import type { TextTranslator, TranslateOutcome } from './translate'
+import type { TextTranslator, TranslateCallOptions, TranslateOutcome } from './translate'
+
+export type PanelViewMode = 'dual' | 'dst' | 'src'
 
 export interface BilingualPanelOptions {
   document: Document
@@ -47,8 +50,12 @@ interface Row {
   readonly dst: HTMLElement
   /** 本行当前对应的原文（去 Markdown 后的段落）。 */
   text: string
+  /** 本行最近一次可复制的译文（纯技术/同语种段落则为原文）。 */
+  translated?: string
   /** 文本版本：文本被改写就 +1，旧请求的结果据此丢弃。 */
   version: number
+  /** 本次请求是否由用户显式点击「重试」触发（绕过宿主负缓存）。 */
+  force?: boolean
 }
 
 /** 同时最多发几个段落请求（llama-server 默认有 4 个 slot）。 */
@@ -61,10 +68,78 @@ const MAX_CONCURRENT_REQUESTS = 2
 export function createBilingualPanel(options: BilingualPanelOptions): BilingualPanel {
   const { document: doc, translator } = options
   const tr = options.t ?? fallbackTranslate
+  const controller = new AbortController()
 
   const root = doc.createElement('div')
   root.className = 'cotx-bi'
   root.setAttribute('data-cot-panel', '1')
+  root.setAttribute('data-cot-view', 'dual')
+
+  let rows: Row[] = []
+  let lastText = ''
+  let disposed = false
+  let activeProvider = ''
+  let copyTimer: ReturnType<typeof setTimeout> | undefined
+
+  // 顶部轻量工具栏：视图切换（双栏 / 仅译文 / 仅原文）+ 一键复制译文
+  const bar = doc.createElement('div')
+  bar.className = 'cotx-bi-bar'
+
+  const tabs = doc.createElement('div')
+  tabs.className = 'cotx-bi-tabs'
+  tabs.setAttribute('role', 'group')
+
+  const viewDefs: ReadonlyArray<readonly [PanelViewMode, string]> = [
+    ['dual', 'bi.viewDual'],
+    ['dst', 'bi.viewDst'],
+    ['src', 'bi.viewSrc'],
+  ]
+  const tabButtons = new Map<PanelViewMode, HTMLButtonElement>()
+  const setViewMode = (mode: PanelViewMode): void => {
+    root.setAttribute('data-cot-view', mode)
+    for (const [key, button] of tabButtons) {
+      const activeMode = key === mode
+      button.className = activeMode ? 'cotx-bi-tab is-active' : 'cotx-bi-tab'
+      button.setAttribute('aria-pressed', activeMode ? 'true' : 'false')
+    }
+  }
+  for (const [mode, labelKey] of viewDefs) {
+    const button = doc.createElement('button')
+    button.type = 'button'
+    button.className = mode === 'dual' ? 'cotx-bi-tab is-active' : 'cotx-bi-tab'
+    button.setAttribute('data-cot-view-btn', mode)
+    button.setAttribute('aria-pressed', mode === 'dual' ? 'true' : 'false')
+    button.textContent = tr(labelKey)
+    button.addEventListener('click', (event) => {
+      event.stopPropagation()
+      if (!disposed) setViewMode(mode)
+    })
+    tabButtons.set(mode, button)
+    tabs.appendChild(button)
+  }
+  bar.appendChild(tabs)
+
+  const copyBtn = doc.createElement('button')
+  copyBtn.type = 'button'
+  copyBtn.className = 'cotx-bi-copy'
+  copyBtn.textContent = tr('bi.copy')
+  copyBtn.addEventListener('click', (event) => {
+    event.stopPropagation()
+    if (disposed) return
+    const output = rows.map((row) => row.translated ?? row.text).join('\n\n')
+    const clipboard = doc.defaultView?.navigator?.clipboard ?? globalThis.navigator?.clipboard
+    if (clipboard !== undefined && typeof clipboard.writeText === 'function') {
+      void clipboard.writeText(output).catch(() => {})
+    }
+    copyBtn.textContent = tr('bi.copied')
+    if (copyTimer !== undefined) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
+      copyTimer = undefined
+      if (!disposed) copyBtn.textContent = tr('bi.copy')
+    }, 1500)
+  })
+  bar.appendChild(copyBtn)
+  root.appendChild(bar)
 
   const head = doc.createElement('div')
   head.className = 'cotx-bi-head'
@@ -85,9 +160,15 @@ export function createBilingualPanel(options: BilingualPanelOptions): BilingualP
   note.textContent = tr('bi.note')
   root.appendChild(note)
 
-  let rows: Row[] = []
-  let lastText = ''
-  let disposed = false
+  /** 实时在底部提示条追加当前实际使用的翻译引擎 / 缓存来源。 */
+  const updateNoteProvider = (provider: string): void => {
+    if (provider === '' || provider === 'none' || provider === 'same-language') return
+    if (activeProvider !== '' && activeProvider !== 'cache' && provider === 'cache') return
+    if (activeProvider === provider) return
+    activeProvider = provider
+    const label = localize(tr, `provider.${provider}`, provider)
+    note.textContent = `${tr('bi.note')} · ${label}`
+  }
 
   /** 等待发送的行；`active` 是正在飞的请求数。 */
   const pending: Row[] = []
@@ -102,9 +183,49 @@ export function createBilingualPanel(options: BilingualPanelOptions): BilingualP
   let tailTimer: ReturnType<typeof setTimeout> | undefined
   const tailSettleMs = options.tailSettleMs ?? 400
 
-  const setCell = (row: Row, state: 'loading' | 'done' | 'failed' | 'technical', text: string) => {
+  const setCell = (
+    row: Row,
+    state: 'loading' | 'done' | 'failed' | 'technical' | 'same-language',
+    text: string,
+  ) => {
     row.dst.setAttribute('data-cot-state', state)
+    if (state === 'done') {
+      renderSpansInto(doc, row.dst, text)
+      return
+    }
     row.dst.textContent = text
+  }
+
+  /** 根据 host 故障码给出可读提示，并附带单行「重试」按钮。 */
+  const failureMessage = (code: TranslateFailureCode | undefined): string => {
+    if (code === 'missing-runtime') return tr('bi.missingRuntime')
+    if (code === 'missing-model') return tr('bi.missingModel')
+    if (code === 'port-busy') return tr('bi.portBusy')
+    return tr('bi.failed')
+  }
+
+  const renderFailedCell = (row: Row, code: TranslateFailureCode | undefined): void => {
+    row.dst.setAttribute('data-cot-state', 'failed')
+    row.dst.textContent = ''
+    const label = doc.createElement('span')
+    label.textContent = failureMessage(code)
+    row.dst.appendChild(label)
+
+    const retry = doc.createElement('button')
+    retry.type = 'button'
+    retry.className = 'cotx-bi-retry'
+    retry.textContent = tr('bi.retry')
+    retry.addEventListener('click', (event) => {
+      event.stopPropagation()
+      if (disposed) return
+      row.version += 1
+      row.force = true
+      row.translated = undefined
+      setCell(row, 'loading', tr('bi.loading'))
+      const rowIndex = rows.indexOf(row)
+      if (rowIndex >= 0) enqueue([rowIndex])
+    })
+    row.dst.appendChild(retry)
   }
 
   /** 建一行（左右两栏），左栏先渲染原文。 */
@@ -128,33 +249,49 @@ export function createBilingualPanel(options: BilingualPanelOptions): BilingualP
     return { root: row, src, dst, text, version: 0 }
   }
 
-  /** 铺结果：失败/纯技术/正常三种状态。 */
+  /** 铺结果：失败 / 纯技术 / 已是目标语言 / 正常译文四种状态。 */
   const applyOutcome = (row: Row, outcome: TranslateOutcome | undefined): void => {
     if (outcome === undefined || !outcome.ok) {
-      setCell(row, 'failed', tr('bi.failed'))
+      if (controller.signal.aborted) return
+      row.translated = undefined
+      renderFailedCell(row, outcome?.errorCode)
       return
     }
     if (outcome.provider === 'none') {
+      row.translated = row.text
       setCell(row, 'technical', tr('bi.technical'))
       return
     }
+    if (outcome.provider === 'same-language') {
+      row.translated = row.text
+      setCell(row, 'same-language', tr('bi.sameLanguage'))
+      return
+    }
+    row.translated = outcome.text
     setCell(row, 'done', outcome.text)
+    updateNoteProvider(outcome.provider)
   }
 
-  /** 发一个段落请求；文本在飞的过程中被改写时丢弃旧结果。 */
+  /** 发一个段落请求；文本在飞的过程中被改写或面板销毁时丢弃旧结果并中止请求。 */
   const startRequest = (row: Row): void => {
     const version = row.version
     const text = row.text
+    const force = row.force === true
+    row.force = false
+    const callOptions: TranslateCallOptions = {
+      ...(force ? { force: true } : {}),
+      signal: controller.signal,
+    }
     active += 1
     translator
-      .translateMany([text])
+      .translateMany([text], callOptions)
       .then((outcomes) => {
-        if (disposed || row.version !== version) return
+        if (disposed || controller.signal.aborted || row.version !== version) return
         applyOutcome(row, outcomes[0])
       })
       .catch(() => {
-        if (disposed || row.version !== version) return
-        setCell(row, 'failed', tr('bi.failed'))
+        if (disposed || controller.signal.aborted || row.version !== version) return
+        renderFailedCell(row, undefined)
       })
       .finally(() => {
         active -= 1
@@ -189,9 +326,9 @@ export function createBilingualPanel(options: BilingualPanelOptions): BilingualP
     if (index >= 0) pending.splice(index, 1)
   }
 
-  /** 延迟补翻：到点时最后一段仍没变才真的送翻。 */
+  /** 延迟补翻：每次尾巴变化都重置计时器，真正等它稳定满 `tailSettleMs` 才送翻。 */
   const scheduleTailFlush = (): void => {
-    if (tailTimer !== undefined) return
+    cancelTailFlush()
     tailTimer = setTimeout(() => {
       tailTimer = undefined
       if (!disposed) flushTail()
@@ -255,6 +392,7 @@ export function createBilingualPanel(options: BilingualPanelOptions): BilingualP
       }
       if (existing.text === paragraph) continue
       existing.text = paragraph
+      existing.translated = undefined
       existing.version += 1
       forgetPending(existing)
       renderSpansInto(doc, existing.src, paragraph)
@@ -282,8 +420,13 @@ export function createBilingualPanel(options: BilingualPanelOptions): BilingualP
     update,
     dispose() {
       disposed = true
+      controller.abort()
       pending.length = 0
       cancelTailFlush()
+      if (copyTimer !== undefined) {
+        clearTimeout(copyTimer)
+        copyTimer = undefined
+      }
       root.remove()
     },
   }

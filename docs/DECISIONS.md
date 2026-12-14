@@ -493,6 +493,117 @@ ADR-016 说「不把模型打包进插件」针对的是 **npm 包体积**（1.1
 
 ---
 
+## ADR-024 适配 DSH 0.3.0-rc.2 + cordis 4.2.0（保持 0.2.x 向后兼容）
+
+**背景**：桌面端升级至 DSH `0.3.0-rc.2`（`cordis 4.2.0`），引入四项与本插件直接相关的变化：
+
+1. `dsh-app-boot` 的 `evaluatePluginCompatibility` 优先校验 `engines.dsh`，缺省时要求 `peerDependencies` 中每个 `@deepseek-ai/dsh*` 都满足运行时版本；旧清单锁定 `^0.2.0-rc.2 || ^0.2.1-rc.2` + `cordis ~4.0.4`，会被直接拒载。
+2. `dsh-client-connection` 移除了 `connection.requestRejection(req)`，改为由 `dsh-host-webserver` 对 `auth: 'required'`（默认）路由统一触发 `webserver/authorize`，在进入 handler 前完成 Host/Origin 与桌面会话凭据校验。
+3. `dsh-client-locale` 已原生内置 8 种语言（`en / zh / ja / es / fr / de / ru / pt`），重复 `addLanguage()` 会抛错。
+4. `dsh-client-ui-chat` 为带思考签名的推理块增加了前置 `<signature>...</signature>` 剥离逻辑，并隐藏纯签名块；同时官方现已提供 `conversation.chat.reasoning.body` 槽位（`priority: 100` 默认实现）。
+
+**决策**：
+
+- **清单版本范围**：新增 `engines.dsh: "^0.2.0-rc.2 || ^0.2.1-rc.2 || ^0.3.0-rc.1"`，同步放宽 `peerDependencies`（`@deepseek-ai/cordis: "^4.0.4"`、`@deepseek-ai/dsh-*: "^0.2.0-rc.2 || ^0.2.1-rc.2 || ^0.3.0-rc.1"`、`react: "^18.2.0 || ^19.0.0"`）。
+- **Host 路由双版本鉴权**：所有 `/_cotx/*` 路由显式声明 `auth: 'required'`（由 `0.3+` webserver 强制鉴权，`0.2.x` 忽略未知字段），同时保留 `connection?.requestRejection?.(req)` 兼容 `0.2.x`。
+- **Client 语言注册防重**：先读 `ctx.locale.getLocale?.()?.locales` 跳过宿主已内置语言，仅补注册缺失语言（如 `zh-Hant`、`ko`）。
+- **数据层推理文本对齐**：在 `src/client/chat.ts` 增加 `stripReasoningSignature()` 与 `visibleReasoningTexts()`，过滤空白块和纯签名块并剥离前置 `<signature>...</signature>`，避免下标偏移和将签名送去翻译。
+- **暂不立即切离 ADR-014**：经实测 `0.3.0-rc.2` 仍保留 `[data-variant="think"][data-expanded]` / `[class*="_thinkBody"]` / `[data-chat-node-key]` 等全部信号；待后续系统梳理界面与体验问题时再统一评估是否迁移到 `conversation.chat.reasoning.body` 槽位。
+- **macOS 路径发现补齐**：`defaultLlamaServerBin()` / `defaultOllamaBin()` 补充 `/opt/homebrew/bin/*`（Apple Silicon Homebrew 默认路径）与 `/Applications/Ollama.app/Contents/Resources/ollama`。
+
+**后果**：同一构建产物可同时运行在 DSH `0.2.0-rc.2` / `0.2.1-rc.2` 与 `0.3.0-rc.2` 上，无需分叉分支。
+
+---
+
+## ADR-025 全新环境零手工配置：模型迁出 `node_modules`、`llama-server` 一键安装与启动快退诊断
+
+**背景**：在全新环境安装 v0.2.0 发布包后，本地模型完全不生效，经全量审计定位为多处设计断层与 bug 叠加：
+
+1. `models/` 未打进发布包，但下载默认模型仍写入 `node_modules/dsh-cot-translate/models/`（pnpm 只读存储会写失败，升级插件也会清空 1.1GB 模型）；
+2. `defaultLlamaServerBin()` 用 `existsSync('llama-server')` 从未真正查找 `$PATH`，且全新环境缺少 `llama-server` 时无任何一键安装途径；
+3. 设置页从未展示 `bundledReady` 或 `llama-server` 诊断，`ensureLocalServer` 以 `stdio: 'ignore'` 启动且不监听子进程提前退出，崩溃后傻等 30 秒只报模糊的“所有翻译来源都不可用”；
+4. `Translator` 在拉起 `llama-server` 之前就开始计时 20s 超时（客户端同样 20s），冷启动加载模型会被提前掐断并写进 30s 负缓存；
+5. `Control.update()` 漏判 `allowOnline`，已展开双语面板在修改设置或下载完模型后不重译，流式尾巴防抖计时器未重置，右栏代码未做富文本渲染，设置页存在重复「更新」按钮与己方端口标红等 UI bug。
+
+**决策**：
+
+- **模型持久化与校验**：所有通过设置页下载的模型（含默认兜底 `hy-mt2-1.8b-q4`）统一落盘到 `~/.dsh/cot-translate/models/`；查找依次兼容 `managedDir()` → 插件目录 `models/` → `~/models/`，并在默认模型缺失时回退至目录中其它已安装模型。下载前支持 `HF_ENDPOINT` 镜像变量，落盘前强制校验 4 字节 `GGUF` 魔数，拒绝代理 HTML 错误页。
+- **零原生依赖的 `llama-server` 自动安装器**（`src/host/llama-install.ts`）：查询 `ggml-org/llama.cpp` 最近 10 个正式 Release（自动跳过无二进制资产的 tag），按当前平台/架构下载官方压缩包并调用系统 `tar`（Windows zip 兜底 PowerShell `Expand-Archive`）解压到 `~/.dsh/cot-translate/runtime/llama.cpp/`，保留伴随动态库（`.dylib`/`.so`/`.dll`）。同时修复 `$PATH` 遍历查找，并支持在设置页指定自定义路径（填目录自动补全文件名）。
+- **快速失败与诊断闭环**：启动期 stderr 写入 `~/.dsh/cot-translate/llama-server.log` 并监听子进程提前退出，崩溃在百毫秒级中止轮询并暴露脱敏错误；`GET /_cotx/state` 新增 `runtime` / `setup` 诊断，`POST /_cotx/setup` 一键并行配置缺失的引擎与默认模型；`POST /_cotx/translate` 与自测返回精确 `errorCode`（`missing-runtime` / `missing-model` / `port-busy` / `runtime-error`），并支持手动点击「重试」带 `force: true` 绕过负缓存。
+- **冷启动与推理超时解耦**：`TranslateProvider.prepare()` 在启动单次推理超时之前完成按需拉起与健康检查；客户端请求超时放宽至 60s。
+- **前端体验补齐**：设置页顶部在缺失依赖时展示「首次使用：配置本地翻译环境」引导卡与引擎状态卡；修复重复按钮、己方端口配色、英文/外语界面下目标语言下拉本地化；双语面板修复防抖重置、右栏行内代码渲染、失败精确提示与单行重试、以及设置变更/安装完成后的实时重译。
+
+**后果**：全新环境安装插件后，打开设置页即可一眼看清缺失项并一键完成引擎与模型安装，无需手工找包、解压或配置路径；本地故障定位从盲猜变为秒级直报。
+
+---
+
+## ADR-026 本地 llama-server 闲置自动卸载、即时释放与 KV Cache 瘦身
+
+**背景**：ADR-017 将本地后端从 Ollama 切到 `llama-server` 后，失去了 Ollama 的 `keep_alive=5m` 自动卸载机制——`llama-server` 拉起后一直常驻到重启电脑，空转持续占用 1.5–4.5 GB 显存/统一内存；同时默认不传 `-np` 会分配 4 槽 KV Cache，高于插件实际 2 路并发需求。
+
+**决策**：
+
+- **插件侧闲置自动停止（默认 5 分钟）**：`src/host/runtime.ts` 通过活跃请求计数（`beginLocalActivity` / `endLocalActivity`）与 `unref()` 定时器追踪空闲时长；仅在无在飞请求且闲置满 `idleMinutes`（默认 5 分钟，设置页可选 `1 / 3 / 5 / 10 / 30 分钟` 或 `0` 常驻）后，向**本插件自己拉起的** PID 发送终止信号，完全释放 100% 显存与内存；不依赖较新版本才有的 `--sleep-idle-seconds` 参数，全平台全版本 `llama-server` 通用。下次未命中 50MB 磁盘缓存时按需自动唤醒。
+- **场景即时释放**：用户关闭「启用翻译」、切换到「用当前对话 API 模型翻译」、点击设置页「释放内存」（`POST /_cotx/stop`），以及插件卸载 / DSH 退出（`ctx.effect` disposer → `control.dispose()`）时，立即停掉托管进程（不动用户手动拉起的外部实例）。
+- **运行期 KV Cache 瘦身**：`llama-server` 启动参数显式指定 `-np 2` 与默认 `-c 2048`（每槽 1024 tokens，充分覆盖 240 字符分句翻译），减少约 50%–75% KV Cache 显存占用。
+
+**后果**：日常不看思维链或命中磁盘缓存时，本地模型 0 内存 / 0 显存占用；冷唤醒耗时 1–2 秒（1.8B OS 页缓存命中），可按个人习惯在设置页调节超时时间或切常驻。
+
+---
+
+## ADR-027 体验、质量与算力效率深度打磨（同语种跳过、全链路取消、代码保护与面板交互）
+
+**背景**：在解决基础可用性与闲置卸载后，对客户端流水线、服务端路由与 UI 交互做了系统性审计，发现 6 类影响日常体验与算力效率的深层隐患：
+
+1. **Markdown 轻量清洗误伤代码**：`normalizeMarkdownLite()` 会把围栏代码块里的 `#` 注释、`-` 参数以及行内代码中的 `__init__` / `**kwargs` 当成 Markdown 删掉；
+2. **同语种重复翻译浪费算力**：中文思考块在目标语言为简体中文时仍会唤醒本地模型重新跑一遍推理；
+3. **自动模式预热并发轰炸与重复请求**：长会话开启 `auto` 时一次性并发触发全部历史思考块，且与用户展开面板重复打模型；
+4. **缺少全链路请求取消**：折叠思考块、切走会话或关闭插件时，后端 `llama-server` 仍在空烧 GPU 推理已丢弃的段落；大文件模型下载一旦点错也无法中途取消；
+5. **推理模型 `<think>` 泄漏**：当用户开启「用对话 API 模型翻译」或接入推理型模型时，输出前置 `<think>...</think>` 会混入译文；
+6. **面板缺少常用交互**：无法切换双栏/仅译文/仅原文视图、无法一键复制译文，也不展示当前生效的翻译来源（本地引擎 / 缓存 / API）。
+
+**决策**：
+
+- **代码感知 Markdown 清洗**：`normalizeMarkdownLite()` 对围栏代码块直接原样返回，普通段落先拆分行内代码 `` `...` ``，只对代码外的自然语言做格式清洗。
+- **保守同语种自动跳过**：`isAlreadyInTargetLanguage()` 对脚本无歧义语种（中文、日文、韩文、俄文、阿拉伯文）在去除代码/URL 后判定高占比（≥ 75% 且 ≥ 4 字），命中时直接返回 `provider: 'same-language'`、0 网络请求且不唤醒模型；拉丁字母语种间保守不猜，避免误判。
+- **在飞去重与串行后台预热**：`TextTranslator` 维护 `inflight` 去重表（且首个调用者主动取消不会拖垮合并等待的其它调用者）；`auto` 模式改为并发度为 1 的串行队列（最新思考块优先），配置变更或禁用时立刻清空并中止队列。
+- **端到端 `AbortSignal` 链路 + 下载取消**：双语面板销毁时中止绑定 `AbortController` → `fetch` 断开 → 服务端 `res.once('close')` 触发 `AbortController` 传至 `Translator` / provider（主动取消绝不污染 30 秒负缓存）；模型下载新增 `POST /_cotx/models/cancel` 与「取消」按钮，同时展示已下载字节数 / 总大小进度。
+- **推理标签清洗**：`stripWrapping()` 在剥离前后引号前先剔除前置 `<think>...</think>`。
+- **双语面板交互增强**：新增轻量顶部工具栏（`双栏 / 仅译文 / 仅原文` 切换 + `复制译文` 按钮），底部提示条实时追加当前实际翻译引擎或「本地缓存」。
+
+**后果**：代码零失真、同语种零算力浪费、面板交互完整可控；折叠或切走页面不再空耗本地 GPU。
+
+---
+
+## ADR-028 本地默认模型升级至腾讯 Hy-MT3（1.8B / 7B GGUF）
+
+**背景**：腾讯混元于 2026-11-24 正式开源最新一代 **Hy-MT3**（Apache-2.0，提供官方 `llama.cpp` GGUF：`tencent/Hy-MT3-1.8B-GGUF` 与 `tencent/Hy-MT3-7B-GGUF`，均沿用 `hunyuan-dense` 架构，现有 `llama-server` 原生支持），相对 Hy-MT2 在真实场景下错译降低 43%、漏译/多译降低 74%、指令遵循错误降低 40%。
+
+**决策**：
+
+- **默认目录升级为 Hy-MT3**：`hy-mt3-1.8b-q4`（1286 MB，默认兜底）、`hy-mt3-1.8b-q8`（1820 MB）、`hy-mt3-7b-q4`（4907 MB），同步更新 9 种 UI 语言文案与 `THIRD_PARTY_LICENSES.md`/文档引用。
+- **对齐 Hy-MT3 官方提示词**：`translationMessages()` 按 Hy-MT3 官方模型卡与 `chat_template.jinja` 改为单条 `user` 提示词（无默认 system prompt），采样参数保持官方推荐值（`temperature: 0.7, top_p: 0.6, top_k: 20, repeat_penalty: 1.05`）。
+- **无痛向后兼容**：`normalizeSettings()` 与 `findModel()` 自动把旧 `settings.json` 里的 `hy-mt2-*` id 映射为同规格 `hy-mt3-*`；`defaultModelPath()` / `pickModel()` 优先匹配 `hy-mt3`，若用户仅存有旧版 `Hy-MT2-*.gguf` 仍可平滑兜底加载而不报错。
+
+**后果**：全新安装与老用户升级均默认获取最新一代 Hy-MT3 翻译质量，且不破坏已有旧模型文件。
+
+---
+
+## ADR-029 全场景显卡自适应、显存拟合降级与下载实时进度反馈
+
+**背景**：用户需要在 macOS Apple Silicon、Windows（NVIDIA/AMD/Intel 独显或纯 CPU 虚拟机）以及 Linux（有/无 Vulkan GPU）等不同硬件上无手工配置即可优先利用 GPU，同时在小显存/驱动异常环境下保证不罢工；此外首次一键初始化与大模型下载时，顶部引导卡和模型卡片需要即时可见的进度条与速率反馈。
+
+**决策**：
+
+- **安装阶段按硬件自动挑包**（`src/host/llama-install.ts`）：新增 `detectVulkanSupport()`，Windows 检测 `System32\vulkan-1.dll`（有则选 Vulkan，无则选 CPU），Linux 检测 `/dev/dri` 或 `/dev/nvidia0` + `libvulkan.so.1`（有则选 `ubuntu-vulkan`，无则选 CPU），macOS 走官方 Metal 包。
+- **运行阶段自适应显存拟合 + 自动回退 CPU**（`src/host/config.ts` / `src/host/providers.ts`）：`gpuLayers` 默认改为 `'auto'`（调用 `llama-server -ngl auto` 自动启用 `--fit on` 按剩余显存分配 GPU 层数）；若遇老版 `llama-server` 报错不认 `auto` 自动回退 `-ngl 99`；若 GPU 启动仍失败（OOM/驱动异常），自动降级 `-ngl 0`（纯 CPU）并记住该实例的回退状态，直至更换模型、更新引擎或重启服务后重新尝试 GPU。
+- **加速设备诊断展示**（`src/host/runtime.ts` / `src/client/settings-view.ts`）：通过缓存的 `llama-server --list-devices` 解析当前实际加速后端（Metal / Vulkan / CUDA / ROCm / SYCL / CPU），在设置页引擎卡片直接展示。
+- **下载进度条与速率可视化**：`DownloadState` / `RuntimeInstallState` 增加 400ms 滑动窗口实时速率 `speedBps`；前端轮询提速至 500ms，在顶部初始化引导卡、引擎卡片与每个模型卡片内均展示 8px 轨道进度条（首字节前及解压阶段用不确定态滑动动画 + 「正在连接…」），同步展示已下载/总大小、百分比、速率与「取消」按钮。
+
+**后果**：跨平台全场景优先吃满 GPU、小显存自动混跑、故障自动保底 CPU，且一切初始化与模型下载过程一目了然。
+
+---
+
 ## 开放问题
 
 1. ~~**内联渲染是否可行**~~ → 已答：不可行（keyed + 替换语义），见 ADR-011；最终用 DOM 注入，见 ADR-014。

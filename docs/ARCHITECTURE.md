@@ -8,10 +8,10 @@
 
 | 模块 | 状态 | 对应源码 | 作用 |
 |---|---|---|---|
-| **双语对照面板** | ✅ 已完成 | `src/client/{attach,bilingual,styles,text}.ts` | 监听展开的 `Think` 思考块，就地插入“左原文、右译文”双栏面板 |
-| **代码保护与分批** | ✅ 已完成 | `src/client/{strip,translate}.ts` | 在浏览器端把代码块、路径、URL、函数名原样分离，只把自然语言分段送翻 |
-| **设置页与模型管理** | ✅ 已完成 | `src/client/{settings-view,prefs}.ts`、`src/host/{control,settings,models}.ts` | 提供开关、时机、33+ 目标语言、模型下载/更新/删除、端口配置、缓存清理与速度自测 |
-| **服务端翻译链与缓存** | ✅ 已完成 | `src/index.ts`、`src/host/{chain,providers,runtime,cache,persistent-cache,routes}.ts` | 按优先级调用会话模型 / 本地 `llama-server`；免费 Google 仅在显式开启在线翻译后作为兜底；提供内存 + 50MB 磁盘缓存 |
+| **双语对照面板** | ✅ 已完成 | `src/client/{attach,bilingual,styles,text}.ts` | 监听展开的 `Think` 思考块，就地插入双栏面板（含双栏/仅译文/仅原文切换、复制译文与卸载取消请求） |
+| **代码保护与分批** | ✅ 已完成 | `src/client/{strip,translate}.ts` | 在浏览器端把代码块、路径、URL、函数名原样分离，支持同语种自动跳过与在飞去重 |
+| **设置页与模型管理** | ✅ 已完成 | `src/client/{settings-view,prefs}.ts`、`src/host/{control,settings,models,llama-install}.ts` | 提供一键配置引导、全阶段下载进度条/取消、开关、时机、33+ 目标语言、模型管理、闲置释放、端口配置、缓存清理与速度自测 |
+| **服务端翻译链与缓存** | ✅ 已完成 | `src/index.ts`、`src/host/{chain,providers,runtime,cache,persistent-cache,routes}.ts` | 按优先级调用会话模型 / 本地 `llama-server`（自适应 GPU + CPU 回退 + 闲置卸载）；免费 Google 默认关闭；内存 + 50MB 磁盘缓存 |
 | **多语言界面（i18n）** | ✅ 已完成 | `src/client/locales/*.json`、`src/client/locales/index.ts` | 内置简中、英、繁中、日、韩、法、德、西、俄 9 种界面语言，随 DSH 语言设置实时切换 |
 
 ---
@@ -32,7 +32,7 @@
 │ 5. 谁先返回先填右栏 + 悬停联动高亮│ ◀─────────── │ 缓存与翻译链：                     │
 │ 6. 设置页（settings.section 槽位）│  返回各段译文 │   内存 LRU (600条) → 磁盘缓存(50MB)│
 └──────────────────────────────────┘              │   → [可选] 当前对话 API 模型       │
-                                                   │   → 本地 llama-server (Hy-MT2)     │
+                                                   │   → 本地 llama-server (Hy-MT3)     │
                                                    │   → [显式开启] 免费 Google 兜底    │
                                                    └────────────────────────────────────┘
 ```
@@ -65,10 +65,10 @@ DSH 的 `conversation.chat.node` 是一个“按键替换（keyed）”槽位：
    - 以 `sha256(目标语言 + "\0" + 原文)` 作为文件名，文件内**只存译文，不落盘原文**（防止思考中包含的敏感片段明文留在缓存目录里，见 [ADR-007](DECISIONS.md)、[ADR-019](DECISIONS.md)）。
    - 超出 50MB 时按修改时间自动清理最旧条目到 90% 水位，也可在设置页一键清空。
 
-### 3.5 本地 `llama-server` 按需拉起与端口管理
+### 3.5 本地 `llama-server` 按需拉起、全场景显卡自适应与闲置释放
 - 默认监听 `127.0.0.1:28457`（避开 8080 等常用端口，可在设置页随时修改并探测端口占用状态，见 [ADR-021](DECISIONS.md)）。
-- 当需要翻译且探测到本地端口未就绪时，插件自动以无窗口模式（detached、`--no-webui`、`--jinja`）启动 `llama-server`。
-- 在设置页切换模型或修改端口时，插件会自动停掉自己之前拉起的 `llama-server` 实例，下次翻译时按新配置重新拉起。
+- 按需无窗口启动（detached、`--no-webui`、`--jinja`、`-np 2`、`-c 2048`），默认使用 `-ngl auto` 按剩余显存自动分配 GPU 层数；遇老版本或 GPU 驱动/显存异常自动按 `auto → 99 → 0` 降级至 CPU 保底可用（见 [ADR-029](DECISIONS.md)）。
+- 默认闲置 5 分钟自动停止托管进程以完全释放显存与内存（可在设置页调为 1–30 分钟、常驻或一键立即释放），切换模型、关闭翻译、切对话 API 模型或退出 DSH 时同步停服（见 [ADR-026](DECISIONS.md)）。
 
 ---
 
@@ -82,6 +82,6 @@ DSH 的 `conversation.chat.node` 是一个“按键替换（keyed）”槽位：
    - Translates paragraph by paragraph (up to 2 concurrent requests) and debounces the active streaming tail by `400ms`.
    - Registers the `Settings → Chain-of-thought translation` page (`settings.section` slot) and 9 UI locales (`zh`, `en`, `zh-Hant`, `ja`, `ko`, `fr`, `de`, `es`, `ru`).
 2. **Host Half (`src/host/`)**:
-   - Exposes same-origin loopback routes under `/_cotx/*` protected by `connection.requestRejection`.
-   - Orchestrates the translation provider chain: optional active conversation API model (`ctx.llm.stream`) → local `llama.cpp` `llama-server` (auto-started headlessly on port `28457` with Tencent **Hy-MT2** GGUF models) → optional Ollama → free Google Translate fallback.
+   - Exposes same-origin loopback routes under `/_cotx/*` with explicit `auth: 'required'` (`0.3+` webserver authorization) and `connection.requestRejection` compatibility (`0.2.x`).
+   - Orchestrates the translation provider chain: optional active conversation API model (`ctx.llm.stream`) → local `llama.cpp` `llama-server` (auto-started headlessly on port `28457` with Tencent **Hy-MT3** GGUF models, adaptive `-ngl auto` GPU/CPU fallback, and 5-min idle auto-unload) → optional Ollama → opt-in Google Translate fallback (disabled by default).
    - Provides a two-tier host cache: in-memory LRU (600 entries, plus 30s negative cache) backed by a 50 MB disk cache (`~/.dsh/cot-translate/cache/`) keyed by `sha256(target + "\0" + source)` that **stores translations only, never source text**.

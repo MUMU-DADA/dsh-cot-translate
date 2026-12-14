@@ -92,12 +92,49 @@ export function attachBilingual(options: AttachOptions): AttachHandle {
   const { document: doc, translator } = options
   const throttleMs = options.throttleMs ?? 120
   const attached = new Map<HTMLElement, Attached>()
-  /** 自动模式已提前翻过的思考行（`nodeKey#index`）。 */
+  /** 自动模式已提前翻过或已入队的思考行（`nodeKey#index`）。 */
   const prefetched = new Set<string>()
+  /** 自动模式串行后台预热队列（一次只跑一个思考块，防止打开长历史会话并发轰炸本地模型）。 */
+  const prefetchQueue: Array<{ sessionId: string; paragraphs: string[] }> = []
+  let prefetchRunning = false
+  let prefetchAbort: AbortController | undefined
   let lastPrefsKey = ''
+  let lastTranslateKey = ''
   let timer: ReturnType<typeof setTimeout> | undefined
   let observer: MutationObserver | undefined
   let disposed = false
+
+  /** 清空并中止正在进行的自动预热任务。 */
+  const cancelPrefetch = (): void => {
+    prefetchQueue.length = 0
+    prefetchAbort?.abort()
+    prefetchAbort = undefined
+  }
+
+  /** 串行消费后台预热队列。 */
+  const drainPrefetch = (): void => {
+    if (prefetchRunning || disposed) return
+    const next = prefetchQueue.shift()
+    if (next === undefined) return
+    if (!prefs().enabled || prefs().mode !== 'auto') {
+      prefetchQueue.length = 0
+      return
+    }
+    prefetchRunning = true
+    const controller = new AbortController()
+    prefetchAbort = controller
+    if (typeof translator.setSessionId === 'function') {
+      translator.setSessionId(next.sessionId)
+    }
+    void translator
+      .translateMany(next.paragraphs, { signal: controller.signal })
+      .catch(() => {})
+      .finally(() => {
+        if (prefetchAbort === controller) prefetchAbort = undefined
+        prefetchRunning = false
+        drainPrefetch()
+      })
+  }
 
   /** 该行对应思考块的原文：优先数据层，退回 DOM。 */
   const textOf = (row: Element, source: HTMLElement | null): string => {
@@ -113,7 +150,7 @@ export function attachBilingual(options: AttachOptions): AttachHandle {
     return source?.textContent ?? ''
   }
 
-  /** 自动模式：把这一行思考的每个段落提前翻好塞进缓存。 */
+  /** 自动模式：把这一行思考入队串行预热（按最新思考优先）。 */
   const prefetchRow = (row: Element): void => {
     if (isRunning(row)) return
     const located = locate(row)
@@ -132,8 +169,9 @@ export function attachBilingual(options: AttachOptions): AttachHandle {
       .map((paragraph) => normalizeMarkdownLite(paragraph))
       .filter((paragraph) => paragraph !== '')
     if (paragraphs.length === 0) return
-    // 面板打开时会按同样的段落切分请求，这里先翻一遍 → 打开即命中缓存。
-    void translator.translateMany(paragraphs).catch(() => {})
+    // 面板打开时会按同样的段落切分请求，这里串行先翻一遍 → 打开即命中缓存且不挤爆 GPU。
+    prefetchQueue.push({ sessionId: located.sessionId, paragraphs })
+    drainPrefetch()
   }
 
   /** 清理所有已注入的面板（关闭功能时）。 */
@@ -148,14 +186,22 @@ export function attachBilingual(options: AttachOptions): AttachHandle {
   const scan = (): void => {
     if (disposed) return
     const current = prefs()
-    const prefsKey = `${current.enabled}|${current.mode}|${current.modelId}|${current.useSessionModel}`
+    const prefsKey = `${current.enabled}|${current.mode}|${current.target}|${current.modelId}|${current.useSessionModel}|${current.allowOnline}|${current.localPort}|${current.llamaBin}|${current.revision}`
+    const translateKey = `${current.target}|${current.modelId}|${current.useSessionModel}|${current.allowOnline}|${current.localPort}|${current.llamaBin}|${current.revision}`
     if (prefsKey !== lastPrefsKey) {
       lastPrefsKey = prefsKey
       prefetched.clear()
+      cancelPrefetch()
     }
+    // 翻译目标/模型/在线开关变化或完成安装/清缓存：重建已展开的面板，立刻按新配置重译。
+    if (lastTranslateKey !== '' && translateKey !== lastTranslateKey) {
+      detachAll()
+    }
+    lastTranslateKey = translateKey
 
     // 关掉翻译：把已注入的面板全部撤掉，恢复 shell 原文。
     if (!current.enabled) {
+      cancelPrefetch()
       detachAll()
       return
     }
@@ -193,9 +239,12 @@ export function attachBilingual(options: AttachOptions): AttachHandle {
       panel.update(textOf(row, source), isRunning(row))
     }
 
-    // 自动模式：折叠着的已完成思考也提前翻（展开即出译文）。
+    // 自动模式：折叠着的已完成思考也串行提前翻（最新思考优先，展开即出译文）。
     if (current.mode === 'auto') {
-      for (const row of Array.from(doc.querySelectorAll(ALL_REASONING))) prefetchRow(row)
+      const rows = Array.from(doc.querySelectorAll(ALL_REASONING)).reverse()
+      for (const row of rows) prefetchRow(row)
+    } else {
+      cancelPrefetch()
     }
 
     // 折叠 / 重渲染 / 切会话：把不再展开的思考块恢复原样。
@@ -245,6 +294,7 @@ export function attachBilingual(options: AttachOptions): AttachHandle {
       observer = undefined
       if (timer !== undefined) clearTimeout(timer)
       timer = undefined
+      cancelPrefetch()
       detachAll()
     },
   }

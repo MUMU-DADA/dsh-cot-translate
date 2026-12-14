@@ -52,6 +52,11 @@ export interface LocaleService {
   /** `dictionaries` 形如 `{ zh: {...}, en: {...}, ja: {...} }`。 */
   register(namespace: string, dictionaries: Record<string, Record<string, string>>): () => void
   bind(namespace: string): Translate
+  /** DSH 0.3+ 暴露当前语言与已注册语言目录，供跳过宿主已内置语言。 */
+  getLocale?(): {
+    readonly active?: string
+    readonly locales?: readonly { readonly id: string }[]
+  }
   /**
    * 往 shell 的语言目录里加一种可选语言（语言选择器里会出现）。
    * `fallback` 必须已注册且最终回退到 en。

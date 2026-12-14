@@ -14,7 +14,7 @@
 - **不引入 GUI 依赖**：本地推理只走 headless 命令行服务（llama.cpp 的 `llama-server`，
   可选 Ollama），不启动托盘/GUI、不要求用户点界面；模型文件放插件目录但不进 git（ADR-015 / ADR-017 / ADR-018）。
 - **不引入原生依赖**：纯 JS/TS + 标准 Node API，避免 node-pty 这类带预编译产物的包
-- **兼容基线是 DSH 0.2.0-rc.2 + cordis 4.0.4**：要用更高版本才有的 API，先在 DECISIONS 里记录并给出降级方案
+- **兼容基线是 DSH 0.2.0-rc.2 / 0.2.1-rc.2 / 0.3.0-rc.2 + cordis 4.0.4–4.2.0**：要用更高版本才有的 API，先在 DECISIONS 里记录并给出降级方案（见 ADR-003 / ADR-024）
 
 ## 开发命令
 

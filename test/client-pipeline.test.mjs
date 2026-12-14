@@ -32,6 +32,7 @@ function loadClient() {
     },
     // 浏览器里由 Web 平台提供的全局；vm 沙箱没有，手动补上。
     AbortSignal,
+    AbortController,
     console,
   }
   vm.runInContext(SOURCE, vm.createContext(sandbox))
@@ -157,5 +158,94 @@ test('sentenceChunks preserves leading punctuation and blank lines in long text'
     const chunks = client.sentenceChunks(source, 80)
     assert.equal(chunks.join(''), source)
     assert.ok(chunks.every(chunk => chunk.length <= 80))
+  }
+})
+
+test('TextTranslator：保留代码前后空格与段落折行，且透传 errorCode 与 force', async () => {
+  const fetchImpl = fakeFetch((body) => okPayload(body.segments))
+  const translator = new client.TextTranslator({ fetchImpl })
+  const text = 'Run `npm test` now.\nSecond line.'
+  const outcome = await translator.translate(text)
+  assert.equal(outcome.ok, true)
+  assert.ok(outcome.text.includes(' `npm test` '), `应保留行内代码前后空格: ${JSON.stringify(outcome.text)}`)
+  assert.ok(outcome.text.includes('\n'), `应保留原有换行: ${JSON.stringify(outcome.text)}`)
+
+  // 本地模式下切换会话不清空客户端缓存
+  const beforeCalls = fetchImpl.calls.length
+  translator.setSessionId('session-a')
+  translator.setSessionId('session-b')
+  await translator.translate(text)
+  assert.equal(fetchImpl.calls.length, beforeCalls, '本地模型切换会话不应清空缓存')
+
+  // 失败时透传 errorCode，force=true 绕过缓存并写入请求体
+  const errFetch = fakeFetch(() => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ translations: [''], provider: '', errorCode: 'missing-model' }),
+  }))
+  const errTranslator = new client.TextTranslator({ fetchImpl: errFetch })
+  const failed = await errTranslator.translate('Need model', { force: true })
+  assert.equal(failed.ok, false)
+  assert.equal(failed.errorCode, 'missing-model')
+  assert.equal(errFetch.calls[0].body.force, true)
+})
+
+test('TextTranslator：同语种自动跳过（0 请求）、在飞去重与信号取消互不误伤', async () => {
+  client.setPrefs({ target: 'zh-Hans' })
+  try {
+    // 1) 已经是目标语言（中文）→ 0 次网络请求
+    const skipFetch = fakeFetch((body) => okPayload(body.segments))
+    const skipTranslator = new client.TextTranslator({ fetchImpl: skipFetch })
+    const same = await skipTranslator.translate('先确认 `package.json` 的依赖版本。')
+    assert.equal(same.ok, true)
+    assert.equal(same.provider, 'same-language')
+    assert.equal(skipFetch.calls.length, 0, '同语种段落不应触发任何请求')
+
+    // 2) 并发重复请求去重：两个并发调用只发 1 次 fetch
+    let releaseFirst
+    let fetchCount = 0
+    const dedupFetch = async (_url, init) => {
+      fetchCount += 1
+      const body = JSON.parse(init.body)
+      if (fetchCount === 1) {
+        await new Promise((resolve) => {
+          releaseFirst = resolve
+        })
+      }
+      return okPayload(body.segments)
+    }
+    const dedupTranslator = new client.TextTranslator({ fetchImpl: dedupFetch })
+    const p1 = dedupTranslator.translate('Shared English reasoning.')
+    const p2 = dedupTranslator.translate('Shared English reasoning.')
+    releaseFirst()
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(fetchCount, 1, '并发相同文本应去重合并为 1 次 HTTP 请求')
+    assert.equal(r1.ok, true)
+    assert.equal(r2.text, r1.text)
+
+    // 3) 首个调用者主动 abort 不应拖垮已合并等待的第二个调用者
+    let abortFetchCalls = 0
+    const abortFetch = async (_url, init) => {
+      abortFetchCalls += 1
+      const body = JSON.parse(init.body)
+      if (abortFetchCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+        })
+      }
+      return okPayload(body.segments)
+    }
+    const abortTranslator = new client.TextTranslator({ fetchImpl: abortFetch })
+    const ctrl1 = new AbortController()
+    const ctrl2 = new AbortController()
+    const firstCall = abortTranslator.translate('Joined sentence.', { signal: ctrl1.signal })
+    const secondCall = abortTranslator.translate('Joined sentence.', { signal: ctrl2.signal })
+    ctrl1.abort()
+    const [firstOut, secondOut] = await Promise.all([firstCall, secondCall])
+    assert.equal(firstOut.ok, false, '主动取消的调用者应 fail-open 返回原文')
+    assert.equal(secondOut.ok, true, '仍在等待的第二个调用者应自动接管完成翻译')
+    assert.equal(abortFetchCalls, 2)
+  } finally {
+    client.setPrefs({ target: '' })
   }
 })

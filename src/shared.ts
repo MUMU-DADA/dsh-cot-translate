@@ -42,6 +42,14 @@ export interface TranslateRequest {
   segments: string[]
 }
 
+export type TranslateFailureCode =
+  | 'disabled'
+  | 'missing-runtime'
+  | 'missing-model'
+  | 'port-busy'
+  | 'runtime-error'
+  | 'all-unavailable'
+
 export interface TranslateResponse {
   /** 与请求 segments 一一对应；失败位置为空串 */
   translations: string[]
@@ -50,6 +58,8 @@ export interface TranslateResponse {
    * `""` = 全部失败（fail-open），`"cache"` = 全部命中缓存。
    */
   provider: string
+  /** 全部失败时的脱敏原因码，供客户端展示可操作提示（不含原文/密钥）。 */
+  errorCode?: TranslateFailureCode
 }
 
 /** 单个 provider 的健康状态（`GET /_cotx/providers`）。 */

@@ -13,18 +13,25 @@ export const PROVIDER_IDS = ['session', 'llamacpp', 'ollama', 'google'] as const
 /** provider id 联合。 */
 export type ProviderId = (typeof PROVIDER_IDS)[number]
 
+/** GPU 卸载层数：`'auto'` 由 llama.cpp 按剩余显存自动拟合（兼容老版自动退回 99 / 0），数字为显式层数。 */
+export type GpuLayersSetting = number | 'auto'
+
 export interface LlamaCppConfig {
   enabled: boolean
   /** llama-server 的地址；默认 127.0.0.1:28457（可在设置页改端口）。 */
   baseURL: string
   /** llama-server 可执行文件；空串 = 自动在常见位置找。 */
   bin: string
-  /** GGUF 模型路径；空串 = 在 `~/models` 里找。 */
+  /** GGUF 模型路径；空串 = 自动发现。 */
   modelPath: string
-  /** 卸载到 GPU 的层数（99 = 全部）。 */
-  gpuLayers: number
-  /** 上下文窗口。 */
+  /** 卸载到 GPU 的层数（默认 `'auto'`，按显存自适应分配并支持失败回退 CPU）。 */
+  gpuLayers: GpuLayersSetting
+  /** 上下文窗口（默认 2048，配合 parallel=2 降低 KV Cache 显存占用）。 */
   ctxSize: number
+  /** 并发槽位数（默认 2，与客户端 2 路并发对齐，避免默认 4 槽浪费显存）。 */
+  parallel: number
+  /** 闲置自动停止时长（毫秒；默认 5 分钟，0 = 不自动停止）。 */
+  idleUnloadMs: number
   /** 连不上时是否拉起 llama-server。 */
   autostart: boolean
 }
@@ -84,8 +91,10 @@ export const DEFAULT_CONFIG: CotConfig = {
     baseURL: 'http://127.0.0.1:28457',
     bin: '',
     modelPath: '',
-    gpuLayers: 99,
-    ctxSize: 4096,
+    gpuLayers: 'auto',
+    ctxSize: 2048,
+    parallel: 2,
+    idleUnloadMs: 5 * 60 * 1000,
     autostart: true,
   },
   ollama: {
@@ -134,6 +143,15 @@ function chainOf(value: unknown, fallback: ProviderId[]): ProviderId[] {
   return seen.size === 0 ? [...fallback] : [...seen]
 }
 
+/** 归一化 GPU 卸载层数：接受 `'auto'`/`'all'` 或 `[0, 999]` 整数，非法值回退默认。 */
+function gpuLayersOf(value: unknown, fallback: GpuLayersSetting): GpuLayersSetting {
+  if (value === 'auto' || value === 'all') return 'auto'
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return clampInt(value, 0, 0, 999)
+  }
+  return fallback
+}
+
 function objectOf(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -165,8 +183,10 @@ export function normalizeConfig(raw: unknown): CotConfig {
       baseURL: llamaBaseURL,
       bin: typeof llamacpp.bin === 'string' ? llamacpp.bin.trim() : '',
       modelPath: typeof llamacpp.modelPath === 'string' ? llamacpp.modelPath.trim() : '',
-      gpuLayers: clampInt(llamacpp.gpuLayers, DEFAULT_CONFIG.llamacpp.gpuLayers, 0, 999),
+      gpuLayers: gpuLayersOf(llamacpp.gpuLayers, DEFAULT_CONFIG.llamacpp.gpuLayers),
       ctxSize: clampInt(llamacpp.ctxSize, DEFAULT_CONFIG.llamacpp.ctxSize, 512, 32768),
+      parallel: clampInt(llamacpp.parallel, DEFAULT_CONFIG.llamacpp.parallel, 1, 8),
+      idleUnloadMs: clampInt(llamacpp.idleUnloadMs, DEFAULT_CONFIG.llamacpp.idleUnloadMs, 0, 7_200_000),
       autostart: flag(llamacpp.autostart, DEFAULT_CONFIG.llamacpp.autostart),
     },
     ollama: {

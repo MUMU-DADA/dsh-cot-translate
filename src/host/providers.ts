@@ -11,19 +11,24 @@
  * 责任，送进来的 segments 已经是自然语言。适配器也不打印原文，只报长度与耗时。
  */
 
-import type { ProviderKind } from '../shared'
-import type { CotConfig } from './config'
+import type { ProviderKind, TranslateFailureCode } from '../shared'
+import type { CotConfig, GpuLayersSetting, ProviderId } from './config'
 import { languageLabel } from './languages'
 import type { LaunchPlan, RuntimeDeps } from './runtime'
 import {
+  beginLocalActivity,
   defaultLlamaServerBin,
   defaultModelPath,
   defaultOllamaBin,
+  endLocalActivity,
   ensureLocalServer,
   ensureOllamaServer,
   hostOf,
+  isCpuFallback,
+  markCpuFallback,
   modelLabel,
   portOf,
+  resolveExplicitLlamaBin,
 } from './runtime'
 
 /** 只取 fetch 的可调用签名，便于单测注入假实现。 */
@@ -35,9 +40,13 @@ export interface ProviderProbe {
   detail?: string
 }
 
-/** 一次翻译请求的附加上下文（例如当前会话 id，供“用对话模型翻译”档使用）。 */
+/** 一次翻译请求的附加上下文（例如当前会话 id、手动重试、客户端断开取消信号）。 */
 export interface TranslateContext {
   sessionId?: string
+  /** 用户显式点击「重试」时为 true，绕过 30 秒失败负缓存。 */
+  force?: boolean
+  /** 调用方取消信号（如折叠思考块或切换会话断开连接），中止后不写入负缓存。 */
+  signal?: AbortSignal
 }
 
 export interface TranslateProvider {
@@ -48,6 +57,11 @@ export interface TranslateProvider {
   labelKey?: string
   /** 本地模型名（远程 provider 没有）。 */
   model?: string
+  /**
+   * 可选预热阶段（如按需拉起本地 llama-server 并等待模型冷加载完成）。
+   * 由 Translator 在启动单次推理超时计时器之前调用，避免冷启动耗时吃光推理超时。
+   */
+  prepare?(fetchImpl: FetchLike): Promise<void>
   /**
    * 逐段翻译，返回与输入等长的数组；任何一段失败即整体抛错，
    * 由 provider 链降级到下一档（不做半成功，避免译文错位）。
@@ -61,6 +75,17 @@ export interface TranslateProvider {
   ): Promise<string[]>
   probe(signal: AbortSignal, fetchImpl: FetchLike): Promise<ProviderProbe>
   listModels?(signal: AbortSignal, fetchImpl: FetchLike): Promise<string[]>
+}
+
+/** 带稳定故障码的错误（供 Translator 透传给 UI 做明确引导，不含任何敏感内容）。 */
+export class ProviderError extends Error {
+  constructor(
+    message: string,
+    readonly failureCode: TranslateFailureCode,
+  ) {
+    super(message)
+    this.name = 'ProviderError'
+  }
 }
 
 /** 目标语言 → 提示词里用的语言名。 */
@@ -91,23 +116,23 @@ function googleTarget(target: string): string {
 }
 
 /**
- * Hy-MT2 是翻译专用模型，指令遵循一般（RESEARCH §6）：提示词短、指令单一，
- * 不要附加解释或格式要求。
+ * Hy-MT3 官方模型卡推荐提示词（无 default system prompt，直接单条 user 指令，
+ * 避免与官方训练模板偏离导致解释性废话或格式失真）。
  */
 function translationMessages(text: string, target: string): Array<{ role: string; content: string }> {
   return [
     {
-      role: 'system',
+      role: 'user',
       content:
-        `You are a translation engine. Translate the user message into ${targetLabel(target)}. ` +
-        'Output only the translation, with no explanations, no quotes and no extra lines.',
+        `Translate the following text into ${targetLabel(target)}. ` +
+        'Note that you should only output the translated result without any additional explanation:\n\n' +
+        text,
     },
-    { role: 'user', content: text },
   ]
 }
 
-/** 官方推荐采样参数（1.8B / 7B 同款）。 */
-const HY_MT2_OPTIONS = {
+/** 官方推荐采样参数（Hy-MT3 1.8B / 7B 同款）。 */
+const HY_MT_OPTIONS = {
   temperature: 0.7,
   top_p: 0.6,
   top_k: 20,
@@ -141,8 +166,9 @@ const MODEL_PREFERENCE: readonly string[] = [
 export function pickModel(available: readonly string[]): string | undefined {
   if (available.length === 0) return undefined
   const entries = available.map((name) => ({ name, lower: name.toLowerCase() }))
-  const hy = entries.filter((entry) => entry.lower.includes('hy-mt2'))
-  const pool = hy.length > 0 ? hy : entries
+  const hy3 = entries.filter((entry) => entry.lower.includes('hy-mt3'))
+  const hy2 = entries.filter((entry) => entry.lower.includes('hy-mt2'))
+  const pool = hy3.length > 0 ? hy3 : hy2.length > 0 ? hy2 : entries
   for (const preference of MODEL_PREFERENCE) {
     const hit = pool.find((entry) => entry.lower.includes(preference))
     if (hit !== undefined) return hit.name
@@ -207,10 +233,22 @@ let runtimeStarting: Promise<unknown> | undefined
  * llama-server 的拉起计划；找不到二进制/模型时返回 undefined（不拉起）。
  * `--jinja` 用模型自带的 chat 模板，`--no-webui` 关掉它自带的网页界面。
  */
-function llamaPlan(config: CotConfig['llamacpp']): LaunchPlan | undefined {
-  const bin = config.bin !== '' ? config.bin : defaultLlamaServerBin()
+function resolveConfiguredBin(bin: string, mockedLaunch: boolean): string | undefined {
+  if (bin === '') return defaultLlamaServerBin()
+  const resolved = resolveExplicitLlamaBin(bin)
+  if (resolved !== undefined) return resolved
+  return mockedLaunch ? bin : undefined
+}
+
+function llamaPlan(
+  config: CotConfig['llamacpp'],
+  mockedLaunch = false,
+  gpuLayersOverride?: GpuLayersSetting,
+): LaunchPlan | undefined {
+  const bin = resolveConfiguredBin(config.bin, mockedLaunch)
   const model = config.modelPath !== '' ? config.modelPath : defaultModelPath()
   if (bin === undefined || model === undefined) return undefined
+  const ngl = gpuLayersOverride ?? config.gpuLayers
   return {
     bin,
     args: [
@@ -222,76 +260,149 @@ function llamaPlan(config: CotConfig['llamacpp']): LaunchPlan | undefined {
       portOf(config.baseURL),
       '-c',
       String(config.ctxSize),
+      '-np',
+      String(config.parallel),
       '-ngl',
-      String(config.gpuLayers),
+      String(ngl),
       '--jinja',
       '--no-webui',
     ],
   }
 }
 
+/** 老版本 llama-server 不认识 `-ngl auto` 时的常见报错特征。 */
+function isAutoNglUnsupportedError(error: string | undefined): boolean {
+  if (error === undefined) return false
+  return /invalid.*argument|unknown.*argument|invalid value|cannot parse|stoi|stoul|\bauto\b/i.test(
+    error,
+  )
+}
+
 /** llama.cpp 本地 provider（llama-server，OpenAI 兼容接口）。 */
 export function createLlamaCppProvider(
   config: CotConfig['llamacpp'],
   runtimeDeps?: RuntimeDeps,
+  onIdleStop?: () => void,
 ): TranslateProvider {
   const base = config.baseURL
-  const loadModelPlan = () => {
-    // 每次调用都重新找一遍：用户可能刚把模型/二进制放进来。
-    const plan = llamaPlan(config)
-    return plan
-  }
-  /** 当前实际会用的模型名（配置优先，其次 `~/models` 里发现的）。 */
+  const mockedLaunch = runtimeDeps?.launch !== undefined
+  const resolveBin = () => resolveConfiguredBin(config.bin, mockedLaunch)
+  const resolveModel = () => (config.modelPath !== '' ? config.modelPath : defaultModelPath())
+  /** 当前实际会用的模型名（配置优先，其次自动发现的 GGUF）。 */
   const currentModel = () => {
     if (config.modelPath !== '') return modelLabel(config.modelPath)
     const discovered = defaultModelPath()
     return discovered === undefined ? 'auto-detect' : modelLabel(discovered)
   }
+  const tryLaunch = (ngl: GpuLayersSetting, fetchImpl: FetchLike) =>
+    ensureLocalServer({
+      baseURL: base,
+      probePath: '/health',
+      fetchImpl,
+      plan: () => llamaPlan(config, mockedLaunch, ngl),
+      ...(runtimeDeps === undefined ? {} : { deps: runtimeDeps }),
+    })
+
+  const ensureReady = async (fetchImpl: FetchLike): Promise<void> => {
+    if (!config.autostart) return
+    const initialNgl: GpuLayersSetting = isCpuFallback(base) ? 0 : config.gpuLayers
+    let result = await tryLaunch(initialNgl, fetchImpl)
+    if (result.ready) return
+
+    // 自适应显卡降级链：
+    // 1) `-ngl auto` 若遇老版本不支持参数，平滑回退 `-ngl 99` 继续尝试 GPU；
+    // 2) GPU 启动失败（显存不足 OOM / Vulkan/Metal 驱动异常），自动回退 `-ngl 0`（纯 CPU）保底可用。
+    if (result.started && initialNgl !== 0) {
+      let gpuFailed = true
+      if (initialNgl === 'auto' && isAutoNglUnsupportedError(result.error)) {
+        const legacyGpu = await tryLaunch(99, fetchImpl)
+        if (legacyGpu.ready) {
+          markCpuFallback(base, false)
+          return
+        }
+        result = legacyGpu
+        gpuFailed = legacyGpu.started
+      }
+      if (gpuFailed) {
+        const cpuRetry = await tryLaunch(0, fetchImpl)
+        if (cpuRetry.ready) {
+          markCpuFallback(base, true)
+          return
+        }
+        result = cpuRetry
+      }
+    }
+
+    // /health 连不上且没能拉起服务：立即给出精确故障码，不再多余打一次 ECONNREFUSED 请求。
+    if (!result.started) {
+      if (resolveBin() === undefined) {
+        throw new ProviderError('llamacpp: llama-server binary not found', 'missing-runtime')
+      }
+      if (resolveModel() === undefined) {
+        throw new ProviderError('llamacpp: local model file not found', 'missing-model')
+      }
+    }
+    throw new ProviderError(
+      `llamacpp: local server unavailable${result.error === undefined ? '' : ` (${result.error})`}`,
+      'runtime-error',
+    )
+  }
+  let prepared = false
   return {
     id: 'llamacpp',
     kind: 'llamacpp',
-    label: 'Local Hy-MT2 (llama.cpp)',
+    label: 'Local Hy-MT3 (llama.cpp)',
     labelKey: 'provider.llamacpp',
     model: currentModel(),
-    async translate(segments, target, signal, fetchImpl) {
-      if (config.autostart) {
-        try {
-          await ensureLocalServer({
-            baseURL: base,
-            probePath: '/health',
-            fetchImpl,
-            plan: loadModelPlan,
-            ...(runtimeDeps === undefined ? {} : { deps: runtimeDeps }),
-          })
-        } catch {
-          // 拉起失败交给下面的请求失败 → 链降级。
-        }
+    async prepare(fetchImpl) {
+      beginLocalActivity(base)
+      try {
+        await ensureReady(fetchImpl)
+        prepared = true
+      } finally {
+        endLocalActivity(base, config.idleUnloadMs, onIdleStop)
       }
-      // 段与段之间并发（llama-server 有多个 slot），整批仍要全部成功。
-      return mapConcurrent(segments, MAX_PARALLEL_SEGMENTS, async (text) => {
-        const response = await fetchImpl(`${base}/v1/chat/completions`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            model: 'local',
-            messages: translationMessages(text, target),
-            temperature: HY_MT2_OPTIONS.temperature,
-            top_p: HY_MT2_OPTIONS.top_p,
-            top_k: HY_MT2_OPTIONS.top_k,
-            repeat_penalty: HY_MT2_OPTIONS.repeat_penalty,
-            max_tokens: numPredictFor(text),
-            stream: false,
-          }),
-          signal,
+    },
+    async translate(segments, target, signal, fetchImpl) {
+      beginLocalActivity(base)
+      try {
+        if (!prepared) await ensureReady(fetchImpl)
+        prepared = false
+        // 段与段之间并发（llama-server 按 parallel 槽位并发），整批仍要全部成功。
+        return await mapConcurrent(segments, MAX_PARALLEL_SEGMENTS, async (text) => {
+          const response = await fetchImpl(`${base}/v1/chat/completions`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              model: 'local',
+              messages: translationMessages(text, target),
+              temperature: HY_MT_OPTIONS.temperature,
+              top_p: HY_MT_OPTIONS.top_p,
+              top_k: HY_MT_OPTIONS.top_k,
+              repeat_penalty: HY_MT_OPTIONS.repeat_penalty,
+              max_tokens: numPredictFor(text),
+              stream: false,
+            }),
+            signal,
+          })
+          if (!response.ok) {
+            if (response.status === 401 || response.status === 403) {
+              throw new ProviderError(llamacppHttpError(response.status), 'port-busy')
+            }
+            throw new Error(llamacppHttpError(response.status))
+          }
+          const payload = (await response.json()) as {
+            choices?: Array<{ message?: { content?: unknown } }>
+          }
+          const content = payload.choices?.[0]?.message?.content
+          if (typeof content !== 'string') throw new Error('llamacpp: malformed response')
+          return stripWrapping(content)
         })
-        if (!response.ok) throw new Error(llamacppHttpError(response.status))
-        const payload = (await response.json()) as {
-          choices?: Array<{ message?: { content?: unknown } }>
-        }
-        const content = payload.choices?.[0]?.message?.content
-        if (typeof content !== 'string') throw new Error('llamacpp: malformed response')
-        return stripWrapping(content)
-      })    },
+      } finally {
+        prepared = false
+        endLocalActivity(base, config.idleUnloadMs, onIdleStop)
+      }
+    },
     async probe(signal, fetchImpl) {
       try {
         const response = await fetchImpl(`${base}/health`, { signal })
@@ -304,6 +415,10 @@ export function createLlamaCppProvider(
           ? { available: true, detail: `model: ${currentModel()}` }
           : { available: false, detail: `HTTP ${response.status}` }
       } catch (error) {
+        if (config.autostart) {
+          if (resolveBin() === undefined) return { available: false, detail: 'missing-runtime' }
+          if (resolveModel() === undefined) return { available: false, detail: 'missing-model' }
+        }
         return { available: false, detail: messageOf(error) }
       }
     },
@@ -354,7 +469,7 @@ export function createOllamaProvider(
   return {
     id: 'ollama',
     kind: 'ollama',
-    label: 'Local Hy-MT2 (Ollama)',
+    label: 'Local Hy-MT3 (Ollama)',
     labelKey: 'provider.ollama',
     model: config.model,
     async translate(segments, target, signal, fetchImpl) {
@@ -373,7 +488,7 @@ export function createOllamaProvider(
           model,
           messages: translationMessages(text, target),
           stream: false,
-          options: { ...HY_MT2_OPTIONS, num_predict: numPredictFor(text) },
+          options: { ...HY_MT_OPTIONS, num_predict: numPredictFor(text) },
         }
         if (config.keepAlive !== '') body.keep_alive = config.keepAlive
         const response = await fetchImpl(`${base}/api/chat`, {
@@ -467,9 +582,10 @@ export function parseGooglePayload(payload: unknown): string {
   return parts.join('').trim()
 }
 
-/** 模型偶尔会把译文包在引号或“译文：”前缀里，去掉这层壳。 */
+/** 模型偶尔会把译文包在 `<think>...</think>`、引号或“译文：”前缀里，去掉这层壳。 */
 export function stripWrapping(text: string): string {
-  let value = text.trim()
+  // 借用推理模型做翻译时可能带出 `<think>...</think>`，优先剥除。
+  let value = text.replace(/^\s*<think>[\s\S]*?<\/think>\s*/i, '').trim()
   const quotePairs: Array<[string, string]> = [
     ['"', '"'],
     ['“', '”'],

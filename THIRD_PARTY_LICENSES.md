@@ -8,17 +8,17 @@ This plugin (`dsh-cot-translate`) is released under the **MIT License** (`© 202
 
 ---
 
-## 1. Hy-MT2 翻译模型 / Hy-MT2 Translation Models
+## 1. Hy-MT3 翻译模型 / Hy-MT3 Translation Models
 
 | 项目 / Item | 内容 / Details |
 |---|---|
-| **组件 / Models** | `Hy-MT2-1.8B`（GGUF `Q4_K_M` / `Q8_0`）、`Hy-MT2-7B`（GGUF `Q4_K_M`） |
+| **组件 / Models** | `Hy-MT3-1.8B`（GGUF `Q4_K_M` / `Q8_0`）、`Hy-MT3-7B`（GGUF `Q4_K_M`）；只读兼容已有旧版 `Hy-MT2` GGUF |
 | **版权 / Copyright** | © Tencent Hunyuan（腾讯混元） |
 | **许可证 / License** | **Apache License 2.0** |
-| **来源 / Source** | <https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF> · <https://huggingface.co/tencent/Hy-MT2-7B-GGUF> |
+| **来源 / Source** | <https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF> · <https://huggingface.co/tencent/Hy-MT3-7B-GGUF> |
 | **许可证全文 / License Text** | <http://www.apache.org/licenses/LICENSE-2.0> |
 
-- **放置位置 / Storage locations**：默认兜底模型位于 `<插件根目录>/models/`（通过 `.gitignore` 排除，不随 npm 源码包发布）；用户在设置页下载的可选模型存放在 `~/.dsh/cot-translate/models/`。
+- **放置位置 / Storage locations**：所有通过设置页下载的模型统一保存在 `~/.dsh/cot-translate/models/`（可通过 `COTX_HOME` 重定向，绝不写入 `node_modules`）；只读兼容 `<插件根目录>/models/` 与旧版 `~/models/`。
 - **界面声明 / UI attribution**：插件设置页中的每个模型条目均直接展示其许可证、版权方与来源仓库。
 
 ---
@@ -32,13 +32,13 @@ This plugin (`dsh-cot-translate`) is released under the **MIT License** (`© 202
 | **许可证 / License** | **MIT License** |
 | **来源 / Source** | <https://github.com/ggml-org/llama.cpp> |
 
-- 运行时二进制文件不由本仓库分发，插件仅在需要本地翻译时以无窗口（headless）方式按需启动它。
+- 运行时二进制文件不由本仓库分发；若用户通过设置页一键安装，会解压到 `~/.dsh/cot-translate/runtime/llama.cpp/`（不改 `$PATH`、不写注册表、不装开机自启），按需以无窗口（headless）方式启动并在闲置后自动停止。
 
 ---
 
 ## 3. 在线翻译兜底 / Online Translation Fallback (Google Translate)
 
-- 当本地模型不可用且未禁用在线兜底时，插件会将**已剔除代码、路径与链接的自然语言片段**发送至 Google 翻译公开接口（`translate.googleapis.com`）。
+- **默认关闭 / Off by default**。只有用户在设置页显式开启「允许在线翻译（Google）」且本地模型不可用时，插件才会将**已剔除代码、路径与链接的自然语言片段**发送至 Google 翻译公开接口（`translate.googleapis.com`）。
 - 该服务不随本插件分发，本插件亦不复制其任何代码；返回的译文仅用于界面显示与本地译文缓存（可随时在设置页一键清空）。
 
 ---

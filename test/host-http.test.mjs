@@ -38,8 +38,10 @@ async function startFakeOllama(model) {
       req.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
         const user = body.messages?.find((message) => message.role === 'user')?.content ?? ''
+        const splitAt = user.indexOf('\n\n')
+        const source = splitAt >= 0 ? user.slice(splitAt + 2) : user
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ message: { content: `译:${user.trim()}` } }))
+        res.end(JSON.stringify({ message: { content: `译:${source.trim()}` } }))
       })
       return
     }
@@ -69,7 +71,7 @@ async function startHost(routes) {
 }
 
 test('end-to-end：本地 provider 翻译 → providers 健康 → models', async (context) => {
-  const model = 'kaelri/hy-mt2:7b-q4_K_M'
+  const model = 'kaelri/hy-mt3:7b-q4_K_M'
   const ollama = await startFakeOllama(model)
   context.after(() => ollama.server.close())
 
@@ -167,4 +169,63 @@ test('end-to-end：provider 全挂时 200 + 空译文（fail-open）', async (co
   const payload = await response.json()
   assert.deepEqual(payload.translations, [''])
   assert.equal(payload.provider, '')
+})
+
+test('end-to-end：全新环境 state/setup 诊断 → 精准 errorCode → settings 实时反映到 providers', async (context) => {
+  const routes = []
+  const ctx = {
+    effect(callback) {
+      callback()
+      return () => {}
+    },
+    webServer: {
+      register(route) {
+        routes.push(route)
+        return () => {}
+      },
+    },
+    logger: { info() {} },
+    get: () => undefined,
+  }
+  host.apply(ctx, {
+    chain: ['llamacpp', 'google'],
+    llamacpp: { enabled: true, autostart: true, bin: '/nonexistent/cotx-test-llama' },
+    google: { enabled: true },
+  })
+  const web = await startHost(routes)
+  context.after(() => web.server.close())
+
+  // 1) 全新环境 /_cotx/state 明确报出缺失 runtime 和 model
+  const stateResp = await fetch(`${web.url}/_cotx/state`)
+  assert.equal(stateResp.status, 200)
+  const state = await stateResp.json()
+  assert.equal(state.setup.ready, false)
+  assert.deepEqual(state.setup.missing, ['runtime', 'model'])
+  assert.equal(state.runtime.binFound, false)
+  assert.equal(state.runtime.modelReady, false)
+
+  // 2) 未配置本地环境时 /_cotx/translate 返回 200 + 精准 errorCode（fail-open，不外发 Google）
+  const txResp = await fetch(`${web.url}/_cotx/translate`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ segments: ['Fresh environment reasoning.'], force: true }),
+  })
+  assert.equal(txResp.status, 200)
+  const tx = await txResp.json()
+  assert.deepEqual(tx.translations, [''])
+  assert.equal(tx.provider, '')
+  assert.equal(tx.errorCode, 'missing-runtime')
+
+  // 3) 修改设置后 /_cotx/providers 实时反映最新 chain / target（不是启动快照）
+  const patchResp = await fetch(`${web.url}/_cotx/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ target: 'ja', allowOnline: true }),
+  })
+  assert.equal(patchResp.status, 200)
+  const provResp = await fetch(`${web.url}/_cotx/providers`)
+  assert.equal(provResp.status, 200)
+  const prov = await provResp.json()
+  assert.equal(prov.target, 'ja')
+  assert.deepEqual(prov.chain, ['llamacpp', 'google'])
 })

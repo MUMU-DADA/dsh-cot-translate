@@ -29,6 +29,10 @@ export interface CotSettings {
   target: string
   /** 本地 llama-server 的端口（可在设置页调整） */
   localPort: number
+  /** 自定义 llama-server 可执行文件路径（"" = 自动发现或使用内置安装器目录） */
+  llamaBin: string
+  /** 闲置自动停止本地服务的分钟数（0 = 常驻不自动停；默认 5 分钟） */
+  idleMinutes: number
 }
 
 /** 目标语言为空（""）表示「还没定，等客户端按自己的语言初始化」。 */
@@ -39,14 +43,37 @@ export const DEFAULT_LOCAL_PORT = 28457
 export const MIN_LOCAL_PORT = 1024
 export const MAX_LOCAL_PORT = 65535
 
+/** 闲置自动卸载默认与上限（分钟；0 表示禁用自动卸载）。 */
+export const DEFAULT_IDLE_MINUTES = 5
+export const MAX_IDLE_MINUTES = 120
+
+/** 默认内置兜底模型 id（Hy-MT3 1.8B Q4_K_M）。 */
+export const DEFAULT_MODEL_ID = 'hy-mt3-1.8b-q4'
+
+/** 旧版 Hy-MT2 模型 id 自动迁移到同规格 Hy-MT3（若本地已有旧 Hy-MT2 GGUF 仍由 defaultModelPath 兜底加载）。 */
+const LEGACY_MODEL_ID_MAP: Record<string, string> = {
+  'hy-mt2-1.8b-q4': 'hy-mt3-1.8b-q4',
+  'hy-mt2-1.8b-q8': 'hy-mt3-1.8b-q8',
+  'hy-mt2-7b-q4': 'hy-mt3-7b-q4',
+}
+
+/** 将模型 id 归一化为当前目录规范 id。 */
+export function canonicalModelId(id: string): string {
+  const trimmed = id.trim()
+  if (trimmed === '') return DEFAULT_MODEL_ID
+  return LEGACY_MODEL_ID_MAP[trimmed] ?? trimmed
+}
+
 export const DEFAULT_SETTINGS: CotSettings = {
   enabled: true,
   mode: 'semi',
-  modelId: 'hy-mt2-1.8b-q4',
+  modelId: DEFAULT_MODEL_ID,
   useSessionModel: false,
   allowOnline: false,
   target: '',
   localPort: DEFAULT_LOCAL_PORT,
+  llamaBin: '',
+  idleMinutes: DEFAULT_IDLE_MINUTES,
 }
 
 /** target 未初始化时，host 端兜底用的语言（客户端没来/拿不到时）。 */
@@ -70,9 +97,9 @@ export function normalizeSettings(raw: unknown): CotSettings {
   const mode = source.mode === 'auto' ? 'auto' : source.mode === 'semi' ? 'semi' : DEFAULT_SETTINGS.mode
   const modelId =
     typeof source.modelId === 'string' && source.modelId.trim() !== ''
-      ? source.modelId.trim()
+      ? canonicalModelId(source.modelId)
       : DEFAULT_SETTINGS.modelId
-  // 只接受 Hy-MT2 支持的语言码；"" 表示待客户端初始化（见 prefs.ensureTargetLanguage）。
+  // 只接受 Hy-MT3 支持的语言码；"" 表示待客户端初始化（见 prefs.ensureTargetLanguage）。
   const rawTarget =
     typeof source.target === 'string'
       ? source.target.trim().slice(0, 32)
@@ -83,6 +110,16 @@ export function normalizeSettings(raw: unknown): CotSettings {
     typeof rawPort === 'number' && Number.isSafeInteger(rawPort) && rawPort >= MIN_LOCAL_PORT && rawPort <= MAX_LOCAL_PORT
       ? rawPort
       : DEFAULT_SETTINGS.localPort
+  const rawBin = typeof source.llamaBin === 'string' ? source.llamaBin.trim().slice(0, 512) : ''
+  const llamaBin = rawBin.includes('\0') ? '' : rawBin
+  const rawIdle = source.idleMinutes
+  const idleMinutes =
+    typeof rawIdle === 'number' &&
+    Number.isSafeInteger(rawIdle) &&
+    rawIdle >= 0 &&
+    rawIdle <= MAX_IDLE_MINUTES
+      ? rawIdle
+      : DEFAULT_SETTINGS.idleMinutes
   return {
     enabled: typeof source.enabled === 'boolean' ? source.enabled : DEFAULT_SETTINGS.enabled,
     mode,
@@ -97,6 +134,8 @@ export function normalizeSettings(raw: unknown): CotSettings {
         : DEFAULT_SETTINGS.allowOnline,
     target,
     localPort,
+    llamaBin,
+    idleMinutes,
   }
 }
 

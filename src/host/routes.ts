@@ -22,12 +22,16 @@ export const MODELS_PATH = '/_cotx/models'
 export const STATE_PATH = '/_cotx/state'
 export const SETTINGS_PATH = '/_cotx/settings'
 export const MODEL_DOWNLOAD_PATH = '/_cotx/models/download'
+export const MODEL_CANCEL_PATH = '/_cotx/models/cancel'
 export const MODEL_DELETE_PATH = '/_cotx/models/delete'
 export const SELFTEST_PATH = '/_cotx/selftest'
 export const RESTART_PATH = '/_cotx/restart'
+export const STOP_PATH = '/_cotx/stop'
 export const PORT_PATH = '/_cotx/port'
 export const CACHE_PATH = '/_cotx/cache'
 export const CACHE_CLEAR_PATH = '/_cotx/cache/clear'
+export const RUNTIME_INSTALL_PATH = '/_cotx/runtime/install'
+export const SETUP_PATH = '/_cotx/setup'
 
 /** 思考片段是自然语言，64KB 已远超正常批量；超过即视为异常输入。 */
 const MAX_BODY_BYTES = 64 * 1024
@@ -42,6 +46,7 @@ const MAX_TOTAL_CHARS = 16000
 export type RouteRegister = (route: {
   kind: 'exact'
   path: string
+  auth?: 'anonymous' | 'required' | 'deny'
   handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
 }) => () => void
 
@@ -50,6 +55,8 @@ export interface TranslateBody {
   segments: string[]
   /** 当前会话 id（「用对话模型翻译」档要用）。 */
   sessionId?: string
+  /** 手动点击「重试」时绕过宿主 30 秒负缓存。 */
+  force?: boolean
 }
 
 export type ParseResult =
@@ -58,7 +65,13 @@ export type ParseResult =
 
 /** 翻译能力的门面：路由只依赖它，测试可注入假实现。 */
 export interface TranslationFacade {
-  translate(segments: readonly string[], target?: string, sessionId?: string): Promise<TranslateResponse>
+  translate(
+    segments: readonly string[],
+    target?: string,
+    sessionId?: string,
+    force?: boolean,
+    signal?: AbortSignal,
+  ): Promise<TranslateResponse>
   providerStates(): Promise<ProviderState[]>
   modelsList(): Promise<string[]>
 }
@@ -163,12 +176,17 @@ export function parseTranslateBody(text: string): ParseResult {
   if (total > MAX_TOTAL_CHARS) {
     return { ok: false, message: `batch larger than ${MAX_TOTAL_CHARS} chars` }
   }
+  const force = record.force
+  if (force !== undefined && typeof force !== 'boolean') {
+    return { ok: false, message: 'force must be a boolean' }
+  }
   return {
     ok: true,
     value: {
       segments: trimmed,
       ...(typeof target === 'string' ? { target } : {}),
       ...(typeof sessionId === 'string' ? { sessionId } : {}),
+      ...(force === true ? { force: true } : {}),
     },
   }
 }
@@ -204,6 +222,7 @@ export function registerRoutes(options: RouteOptions): Array<() => void> {
       register({
         kind: 'exact',
         path,
+        auth: 'required',
         handler: async (req, res) => {
           if (guard(req, res)) return
           // 非法/超限请求体一律拒绝，绝不把 null 当 {} 传给控制方法（否则会误触发重启/清缓存）。
@@ -225,6 +244,7 @@ export function registerRoutes(options: RouteOptions): Array<() => void> {
     register({
       kind: 'exact',
       path: TRANSLATE_PATH,
+      auth: 'required',
       handler: async (req, res) => {
         if (guard(req, res)) return
         if (req.method !== 'POST') {
@@ -241,12 +261,24 @@ export function registerRoutes(options: RouteOptions): Array<() => void> {
           sendJson(res, 400, { error: 'bad-request', message: parsed.message })
           return
         }
-        const result = await facade.translate(
-          parsed.value.segments,
-          parsed.value.target,
-          parsed.value.sessionId,
-        )
-        sendJson(res, 200, result)
+        const abortController = new AbortController()
+        const onClose = (): void => {
+          if (!res.writableEnded) abortController.abort()
+        }
+        if (typeof res.once === 'function') res.once('close', onClose)
+        try {
+          const result = await facade.translate(
+            parsed.value.segments,
+            parsed.value.target,
+            parsed.value.sessionId,
+            parsed.value.force,
+            abortController.signal,
+          )
+          if (abortController.signal.aborted || res.writableEnded) return
+          sendJson(res, 200, result)
+        } finally {
+          if (typeof res.off === 'function') res.off('close', onClose)
+        }
       },
     }),
   )
@@ -254,17 +286,19 @@ export function registerRoutes(options: RouteOptions): Array<() => void> {
     register({
       kind: 'exact',
       path: PROVIDERS_PATH,
+      auth: 'required',
       handler: async (req, res) => {
         if (guard(req, res)) return
         if (req.method !== 'GET') {
           sendMethodNotAllowed(res, 'GET')
           return
         }
+        const currentConfig = control?.configView() ?? config
         const providers = await facade.providerStates()
         sendJson(res, 200, {
-          enabled: config.enabled,
-          target: config.target,
-          chain: [...config.chain],
+          enabled: currentConfig.enabled,
+          target: currentConfig.target,
+          chain: [...currentConfig.chain],
           providers,
         })
       },
@@ -275,6 +309,7 @@ export function registerRoutes(options: RouteOptions): Array<() => void> {
     register({
       kind: 'exact',
       path: MODELS_PATH,
+      auth: 'required',
       handler: async (req, res) => {
         if (guard(req, res)) return
         if (req.method !== 'GET') {
@@ -318,6 +353,19 @@ export function registerRoutes(options: RouteOptions): Array<() => void> {
     sendJson(res, 202, { started: id })
   })
 
+  exact(MODEL_CANCEL_PATH, async (req, res, body) => {
+    if (req.method !== 'POST') {
+      sendMethodNotAllowed(res, 'POST')
+      return
+    }
+    const id = typeof body.id === 'string' ? body.id : ''
+    if (id === '') {
+      sendJson(res, 400, { error: 'bad-request', message: 'id is required' })
+      return
+    }
+    sendJson(res, 200, control.cancelDownload(id))
+  })
+
   exact(MODEL_DELETE_PATH, async (req, res, body) => {
     if (req.method !== 'POST') {
       sendMethodNotAllowed(res, 'POST')
@@ -341,6 +389,14 @@ export function registerRoutes(options: RouteOptions): Array<() => void> {
       return
     }
     sendJson(res, 200, control.restart())
+  })
+
+  exact(STOP_PATH, async (req, res) => {
+    if (req.method !== 'POST') {
+      sendMethodNotAllowed(res, 'POST')
+      return
+    }
+    sendJson(res, 200, control.stop())
   })
 
   exact(PORT_PATH, async (req, res) => {
@@ -371,6 +427,28 @@ export function registerRoutes(options: RouteOptions): Array<() => void> {
       return
     }
     sendJson(res, 200, control.clearCache())
+  })
+
+  exact(RUNTIME_INSTALL_PATH, async (req, res) => {
+    if (req.method !== 'POST') {
+      sendMethodNotAllowed(res, 'POST')
+      return
+    }
+    void control.installRuntime().catch(() => {
+      // 失败原因已记在 runtimeInstallState 里
+    })
+    sendJson(res, 202, { started: 'runtime' })
+  })
+
+  exact(SETUP_PATH, async (req, res) => {
+    if (req.method !== 'POST') {
+      sendMethodNotAllowed(res, 'POST')
+      return
+    }
+    void control.setup().catch(() => {
+      // 各分项的失败状态均已记录在 runtime.install / download 列表里
+    })
+    sendJson(res, 202, { started: 'setup' })
   })
 
   return disposers

@@ -509,7 +509,7 @@ test('首次运行：目标语言按客户端语言写入一次，之后不再�
     settings: {
       enabled: true,
       mode: 'semi',
-      modelId: 'hy-mt2-1.8b-q4',
+      modelId: 'hy-mt3-1.8b-q4',
       useSessionModel: false,
       target: '',
     },
@@ -544,4 +544,295 @@ test('首次运行：目标语言按客户端语言写入一次，之后不再�
     document.documentElement.lang = previousLang
     client.setPrefs({ target: '' })
   }
+})
+
+test('DSH 0.3+ 语言注册：跳过宿主 getLocale() 已内置的语言，仅注册缺失项', () => {
+  const addedLanguages = []
+  const ctx = {
+    effect(callback) {
+      callback()
+      return () => {}
+    },
+    slots: {
+      inject(_name, activate) {
+        activate()
+        return () => {}
+      },
+      register() {
+        return () => {}
+      },
+    },
+    locale: {
+      register() {
+        return () => {}
+      },
+      bind() {
+        return (key) => key
+      },
+      getLocale() {
+        return {
+          active: 'zh',
+          locales: ['en', 'zh', 'ja', 'es', 'fr', 'de', 'ru', 'pt'].map((id) => ({ id })),
+        }
+      },
+      addLanguage(language) {
+        addedLanguages.push(language.id)
+        return () => {}
+      },
+    },
+    sessions: { binding: () => undefined },
+    uiConversation: { binding: () => ({ target: () => ({ getSnapshot: () => undefined }) }) },
+  }
+  client.apply(ctx)
+  assert.deepEqual(addedLanguages, ['zh-Hant', 'ko'], '宿主已内置的 8 种语言不应重复注册')
+})
+
+test('DSH 0.3+ 推理签名剥离：跳过纯 signature 块并剥离前置 <signature>...</signature>', () => {
+  assert.equal(client.stripReasoningSignature('<signature>abc123</signature>\n\nReal thought.'), 'Real thought.')
+  assert.equal(client.stripReasoningSignature('<signature>only-sig</signature>\n'), '')
+  assert.equal(client.stripReasoningSignature('<signature>unclosed-stream'), '')
+  assert.equal(client.stripReasoningSignature('<tag>keep normal xml</tag>'), '<tag>keep normal xml</tag>')
+
+  const blocks = [
+    { kind: 'reasoning', text: '   ' },
+    { kind: 'reasoning', text: '<signature>sig-only</signature>' },
+    { kind: 'reasoning', text: '<signature>sig-1</signature>\nFirst visible.' },
+    { kind: 'text', text: 'Answer' },
+    { kind: 'reasoning', text: 'Second visible.' },
+  ]
+  assert.deepEqual(Array.from(client.visibleReasoningTexts(blocks)), ['First visible.', 'Second visible.'])
+})
+
+test('右栏译文保留行内代码高亮 + 失败提示精确错误码与点击重试恢复', async (context) => {
+  const fixture = chatFixture({ text: 'Run `npm test` first.' })
+  let attempt = 0
+  let lastForce = false
+  const translator = {
+    async translateMany(texts, opts) {
+      attempt += 1
+      lastForce = opts?.force === true
+      if (attempt === 1) {
+        return texts.map((text) => ({
+          ok: false,
+          text,
+          provider: '',
+          errorCode: 'missing-model',
+        }))
+      }
+      return texts.map(() => ({
+        ok: true,
+        text: '先运行 `npm test`。',
+        provider: 'llamacpp',
+      }))
+    },
+  }
+  const handle = client.attachBilingual({
+    document,
+    translator,
+    lookup: () => undefined,
+    throttleMs: 0,
+  })
+  context.after(() => handle.dispose())
+  handle.scan()
+  await flush()
+
+  const dst = fixture.body.querySelector('.cotx-bi-dst')
+  assert.equal(dst.getAttribute('data-cot-state'), 'failed')
+  assert.match(dst.textContent, /未下载本地模型/, '应按 missing-model 给出明确提示')
+  const retryBtn = dst.querySelector('button.cotx-bi-retry')
+  assert.ok(retryBtn !== null, '失败行应提供重试按钮')
+
+  retryBtn.click()
+  await flush()
+  assert.equal(lastForce, true, '点击重试应传 force: true 绕过宿主负缓存')
+  assert.equal(dst.getAttribute('data-cot-state'), 'done')
+  const inlineCode = dst.querySelector('code.cotx-bi-inline-code')
+  assert.ok(inlineCode !== null, '右栏行内代码应渲染为 code 标签而非裸反引号')
+  assert.equal(inlineCode.textContent, '`npm test`')
+})
+
+test('设置变化 / 下载完成后已展开的双语面板立即重译', async (context) => {
+  const fixture = chatFixture({ text: 'Hello world.' })
+  let label = 'v1'
+  const translator = {
+    calls: [],
+    async translateMany(texts) {
+      this.calls.push([...texts])
+      return texts.map((text) => ({ ok: true, text: `${label}:${text}`, provider: 'llamacpp' }))
+    },
+  }
+  const handle = client.attachBilingual({
+    document,
+    translator,
+    lookup: () => undefined,
+    throttleMs: 0,
+  })
+  context.after(() => handle.dispose())
+  handle.scan()
+  await flush()
+  assert.equal(fixture.body.querySelector('.cotx-bi-dst').textContent, 'v1:Hello world.')
+
+  // 模拟设置页完成模型下载或切换目标语言后触发版本递增
+  label = 'v2'
+  client.bumpPrefsRevision()
+  handle.scan()
+  await flush()
+  assert.equal(
+    fixture.body.querySelector('.cotx-bi-dst').textContent,
+    'v2:Hello world.',
+    '已展开面板应立即用新配置重译',
+  )
+})
+
+test('代码保护：normalizeMarkdownLite 不破坏围栏代码块与行内代码中的符号', () => {
+  const fenced = '```python\n# comment\n- flag\ndef __init__(self, **kwargs):\n    pass\n```'
+  assert.equal(client.normalizeMarkdownLite(fenced), fenced, '围栏代码块内容必须逐字保留')
+
+  const inline = '- Call **important** `__init__(**kwargs)` and ~~old~~ `a_b_c`'
+  assert.equal(
+    client.normalizeMarkdownLite(inline),
+    '• Call important `__init__(**kwargs)` and old `a_b_c`',
+    '行内代码中的 __ / ** 不得被去 Markdown 破坏',
+  )
+})
+
+test('同语种检测：准确跳过已是目标语言的段落，绝不误判拉丁字母语种', () => {
+  assert.equal(client.isAlreadyInTargetLanguage('先检查 `config.ts` 中的配置项是否正确。', 'zh-Hans'), true)
+  assert.equal(client.isAlreadyInTargetLanguage('Let me check the configuration first.', 'zh-Hans'), false)
+  assert.equal(client.isAlreadyInTargetLanguage('まず設定ファイルを確認します。', 'ja'), true)
+  assert.equal(client.isAlreadyInTargetLanguage('먼저 설정 파일을 확인합니다.', 'ko'), true)
+  assert.equal(client.isAlreadyInTargetLanguage('Сначала проверим файл конфигурации.', 'ru'), true)
+  // 拉丁字母间（英/法/德等）保守不猜，避免误跳过
+  assert.equal(client.isAlreadyInTargetLanguage('Bonjour tout le monde.', 'en'), false)
+  assert.equal(client.isAlreadyInTargetLanguage('Hello world.', 'fr'), false)
+})
+
+test('面板工具栏：双栏/仅译文/仅原文切换、一键复制译文、同语种提示、引擎来源与卸载中止', async (context) => {
+  const fixture = chatFixture({ text: 'First English para.\n\n已是中文段落。' })
+  let copiedText = ''
+  const prevClipboard = window.navigator.clipboard
+  Object.defineProperty(window.navigator, 'clipboard', {
+    value: {
+      async writeText(value) {
+        copiedText = value
+      },
+    },
+    configurable: true,
+  })
+  const signals = []
+  const translator = {
+    async translateMany(texts, opts) {
+      signals.push(opts?.signal)
+      return texts.map((text) =>
+        text.includes('已是中文')
+          ? { ok: true, text, provider: 'same-language' }
+          : { ok: true, text: `译:${text}`, provider: 'llamacpp' },
+      )
+    },
+  }
+  const handle = client.attachBilingual({
+    document,
+    translator,
+    lookup: () => undefined,
+    throttleMs: 0,
+  })
+  context.after(() => {
+    handle.dispose()
+    Object.defineProperty(window.navigator, 'clipboard', {
+      value: prevClipboard,
+      configurable: true,
+    })
+  })
+  handle.scan()
+  await flush()
+
+  const panel = fixture.body.querySelector('[data-cot-panel]')
+  assert.equal(panel.getAttribute('data-cot-view'), 'dual')
+  // 同语种段落显示明确状态而非重复调模型
+  const rows = fixture.body.querySelectorAll('[data-cot-pair]')
+  assert.equal(rows[1].querySelector('.cotx-bi-dst').getAttribute('data-cot-state'), 'same-language')
+  assert.match(rows[1].querySelector('.cotx-bi-dst').textContent, /目标语言/)
+
+  // 底部提示条实时展示实际使用的翻译引擎
+  assert.match(fixture.body.querySelector('.cotx-bi-note').textContent, /本地 Hy-MT3/)
+
+  // 切换「仅译文」「仅原文」视图
+  panel.querySelector('[data-cot-view-btn="dst"]').click()
+  assert.equal(panel.getAttribute('data-cot-view'), 'dst')
+  assert.equal(panel.querySelector('[data-cot-view-btn="dst"]').getAttribute('aria-pressed'), 'true')
+  panel.querySelector('[data-cot-view-btn="src"]').click()
+  assert.equal(panel.getAttribute('data-cot-view'), 'src')
+
+  // 点击「复制译文」应合并译文段与同语种原文段，并反馈「已复制」
+  const copyBtn = panel.querySelector('.cotx-bi-copy')
+  copyBtn.click()
+  assert.equal(copiedText, '译:First English para.\n\n已是中文段落。')
+  assert.equal(copyBtn.textContent, '已复制')
+
+  // 折叠思考块时应中止面板绑定的 AbortSignal
+  assert.ok(signals.length >= 1 && signals[0] !== undefined)
+  assert.equal(signals[0].aborted, false)
+  fixture.row.removeAttribute('data-expanded')
+  handle.scan()
+  assert.equal(signals[0].aborted, true, '折叠销毁面板后应中止在飞翻译请求信号')
+})
+
+test('自动模式预热队列：严格串行（并发 1）、最新思考优先，切回半自动立即中止队列', async (context) => {
+  client.setPrefs({ mode: 'auto', enabled: true })
+  document.body.innerHTML = `
+    <div data-conversation-session="session-queue">
+      <div data-chat-node-key="node-1"><div data-variant="think" data-state="ok"></div></div>
+      <div data-chat-node-key="node-2"><div data-variant="think" data-state="ok"></div></div>
+      <div data-chat-node-key="node-3"><div data-variant="think" data-state="ok"></div></div>
+    </div>
+  `
+  const order = []
+  const pending = []
+  let active = 0
+  let maxActive = 0
+  const translator = {
+    translateMany(texts, opts) {
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      order.push(texts[0])
+      return new Promise((resolve) => {
+        pending.push({
+          signal: opts?.signal,
+          finish: () => {
+            active -= 1
+            resolve(texts.map((text) => ({ ok: true, text: `译:${text}`, provider: 'llamacpp' })))
+          },
+        })
+      })
+    },
+  }
+  const handle = client.attachBilingual({
+    document,
+    translator,
+    lookup: (_session, nodeKey) => `Text of ${nodeKey}`,
+    throttleMs: 0,
+  })
+  context.after(() => {
+    handle.dispose()
+    client.setPrefs({ mode: 'semi' })
+  })
+
+  handle.scan()
+  await flush()
+  assert.equal(maxActive, 1, '自动预热必须严格串行，不能并发轰炸本地模型')
+  assert.deepEqual(order, ['Text of node-3'], '应优先预热最新的思考块（node-3）')
+
+  // 完成 node-3 → 自动推进到 node-2
+  pending[0].finish()
+  await flush()
+  assert.deepEqual(order, ['Text of node-3', 'Text of node-2'])
+  assert.equal(maxActive, 1)
+
+  // 切回半自动 → 立刻中止正在进行的 node-2 预热，不再发起 node-1
+  client.setPrefs({ mode: 'semi' })
+  handle.scan()
+  assert.equal(pending[1].signal?.aborted, true, '切回半自动应中止在飞预热请求')
+  pending[1].finish()
+  await flush()
+  assert.deepEqual(order, ['Text of node-3', 'Text of node-2'], '取消后不应继续消费剩余队列')
 })

@@ -17,6 +17,10 @@ export interface ClientPrefs {
   modelId: string
   useSessionModel: boolean
   allowOnline: boolean
+  localPort: number
+  llamaBin: string
+  /** 设置页完成下载/安装/清缓存/重启时递增，触发已展开面板立即重译。 */
+  revision: number
 }
 
 export const DEFAULT_PREFS: ClientPrefs = {
@@ -24,9 +28,12 @@ export const DEFAULT_PREFS: ClientPrefs = {
   mode: 'semi',
   /** 空串 = 还没初始化，等 ensureTargetLanguage() 按客户端语言写一次。 */
   target: '',
-  modelId: 'hy-mt2-1.8b-q4',
+  modelId: 'hy-mt3-1.8b-q4',
   useSessionModel: false,
   allowOnline: false,
+  localPort: 28457,
+  llamaBin: '',
+  revision: 0,
 }
 
 /** host `/state` 里与设置相关的部分。 */
@@ -60,8 +67,16 @@ export function setPrefs(next: Partial<ClientPrefs>): void {
     modelId: merged.modelId,
     useSessionModel: merged.useSessionModel,
     allowOnline: merged.allowOnline,
+    localPort: typeof merged.localPort === 'number' ? merged.localPort : current.localPort,
+    llamaBin: typeof merged.llamaBin === 'string' ? merged.llamaBin : current.llamaBin,
+    revision: typeof merged.revision === 'number' ? merged.revision : current.revision,
   }
   for (const listener of listeners) listener(current)
+}
+
+/** 强制递增版本号并通知监听者（用于模型下载完成/运行时安装完成/清缓存/重启后立即重译）。 */
+export function bumpPrefsRevision(): void {
+  setPrefs({ revision: current.revision + 1 })
 }
 
 /** 从 host 拉取设置并广播；失败时保留当前值。 */

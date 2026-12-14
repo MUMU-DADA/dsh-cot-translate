@@ -8,11 +8,11 @@
  * ChatNodeStore 数据层取（保证围栏代码不被当成自然语言），拿不到才退回 DOM 文本。
  * 详见 docs/DECISIONS.md ADR-011 / ADR-014。
  *
- * 兼容基线：DSH 0.2.0-rc.2 / 0.2.1-rc.2 + cordis 4.0.4 / 4.0.5。
+ * 兼容基线：DSH 0.2.0-rc.2 / 0.2.1-rc.2 / 0.3.0-rc.2 + cordis 4.0.4–4.2.0。
  */
 
 import { attachBilingual } from './attach'
-import type { AssistantStepData } from './chat'
+import { visibleReasoningTexts, type AssistantStepData } from './chat'
 import type { ClientContext } from './cordis'
 import { LOCALE_PACKS, LOCALES } from './locales'
 import { ensureTargetLanguage, loadPrefs, onPrefs } from './prefs'
@@ -43,8 +43,7 @@ function reasoningTextAt(
     if (snapshot === undefined) return undefined
     const node = snapshot.nodes.source(nodeKey).getSnapshot()
     const blocks: AssistantStepData['blocks'] = node?.data.blocks
-    const reasoning = (blocks ?? []).filter((block) => block.kind === 'reasoning')
-    return reasoning[rowIndex]?.text
+    return visibleReasoningTexts(blocks)[rowIndex]
   } catch {
     // 会话切换 / 目标未就绪时的瞬时状态：交给 DOM 文本兜底。
     return undefined
@@ -59,10 +58,14 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(name, LOCALES), `${name}: dictionaries`)
   ctx.effect(installStyles, `${name}: styles`)
 
-  // 插件额外提供的 UI 语言（shell 只自带 zh / en；这些会出现在语言选择器里）。
+  // 插件额外提供的 UI 语言：跳过宿主已内置/已注册的语言（0.3+ 已内置 8 种语言，仅补缺失项）。
   ctx.effect(() => {
     const disposers: Array<() => void> = []
+    const existing = new Set<string>(
+      (ctx.locale.getLocale?.()?.locales ?? []).map((item) => item.id.toLowerCase()),
+    )
     for (const pack of LOCALE_PACKS) {
+      if (existing.has(pack.id.toLowerCase())) continue
       try {
         disposers.push(
           ctx.locale.addLanguage({
@@ -142,7 +145,13 @@ export function apply(ctx: ClientContext): void {
 // ── 供测试直接引用的纯逻辑（对宿主 Loader 无副作用）─────────────────────
 export { attachBilingual } from './attach'
 export { createBilingualPanel } from './bilingual'
-export { collectReasoning, reasoningCharCount, singleLinePreview } from './chat'
+export {
+  collectReasoning,
+  reasoningCharCount,
+  singleLinePreview,
+  stripReasoningSignature,
+  visibleReasoningTexts,
+} from './chat'
 export {
   LOCALES,
   LOCALE_PACKS,
@@ -153,6 +162,7 @@ export {
 } from './locales'
 export {
   DEFAULT_PREFS,
+  bumpPrefsRevision,
   detectTargetLanguage,
   ensureTargetLanguage,
   loadPrefs,
@@ -170,5 +180,11 @@ export {
   sentenceChunks,
   splitForTranslation,
 } from './strip'
-export { isTechnicalOnly, normalizeMarkdownLite, paragraphsOf, renderSpansInto } from './text'
+export {
+  isAlreadyInTargetLanguage,
+  isTechnicalOnly,
+  normalizeMarkdownLite,
+  paragraphsOf,
+  renderSpansInto,
+} from './text'
 export { TRANSLATE_ENDPOINT, TextTranslator, sharedTranslator } from './translate'

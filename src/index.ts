@@ -44,13 +44,15 @@ export interface WebServerLike {
   register(route: {
     kind: 'exact'
     path: string
+    /** DSH 0.3+ 路由鉴权策略（默认为 required，由 webserver/authorize 统一执行 trust fence 与会话鉴权）；0.2.x 会忽略未知字段。 */
+    auth?: 'anonymous' | 'required' | 'deny'
     handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
   }): () => void
 }
 
-/** 宿主的连接/信任服务：`undefined` 表示放行，返回状态码表示拒绝。 */
+/** 宿主的连接/信任服务：0.2.x 提供 `requestRejection`（`undefined` 表示放行，返回状态码表示拒绝）；0.3+ 由 `webserver/authorize` 接管。 */
 export interface ConnectionLike {
-  requestRejection(req: IncomingMessage): number | undefined
+  requestRejection?(req: IncomingMessage): number | undefined
 }
 
 /** 宿主经 cordis 传给 host 半的 Context（只声明用到的成员）。 */
@@ -206,8 +208,10 @@ export function apply(ctx: HostContext, rawConfig?: unknown): void {
     bindSessionHooks(ctx)
   }
 
-  // trust fence：桌面端由 connection 服务判定来源；拿不到就退化为“不额外拦截”，
-  // 但路由仍然只挂在 profile 的 loopback webserver 上（见 ADR-007）。
+  // trust fence：
+  // - DSH 0.3+：所有路由均以 `auth: 'required'` 注册，由 `dsh-host-webserver` 在进入 handler 前
+  //   通过 `webserver/authorize`（`HostConnectionService`）统一校验 Host/Origin 与会话凭据；
+  // - DSH 0.2.x：保留 `connection.requestRejection(req)` 兼容路径。
   const connection = serviceOf<ConnectionLike>(ctx, 'connection')
   const guard = (req: IncomingMessage, res: ServerResponse): boolean => {
     const rejection = connection?.requestRejection?.(req)
@@ -227,6 +231,7 @@ export function apply(ctx: HostContext, rawConfig?: unknown): void {
     })
     return () => {
       for (const dispose of disposers) dispose()
+      control.dispose()
     }
   }, `${name}: routes`)
 }
@@ -243,17 +248,45 @@ export type {
   ProviderId,
 } from './host/config'
 export { Control } from './host/control'
-export type { ControlState, SelfTestResult } from './host/control'
+export type {
+  AcceleratorDiagnostics,
+  ControlState,
+  RuntimeDiagnostics,
+  SelfTestResult,
+  SetupDiagnostics,
+} from './host/control'
+export {
+  detectVulkanSupport,
+  findBinaryDir,
+  installLlamaRuntime,
+  llamaBinaryName,
+  managedLlamaServerBin,
+  managedRuntimeDir,
+  resetRuntimeInstallState,
+  runtimeInstallState,
+  selectReleaseAsset,
+} from './host/llama-install'
+export type {
+  InstallRuntimeOptions,
+  ReleaseAssetLike,
+  ReleaseLike,
+  RuntimeInstallState,
+  SelectedReleaseAsset,
+} from './host/llama-install'
 export {
   MODEL_CATALOG,
   adoptLegacyModel,
   bundledDir,
+  cancelModelDownload,
   deleteModel,
   downloadModel,
   downloadStateOf,
   findModel,
+  hasValidGgufHeader,
   listModels,
   managedDir,
+  resolveDownloadUrl,
+  resolveFallbackModel,
   resolveModelPath,
 } from './host/models'
 export type { DownloadState, ModelEntry, ModelStatus } from './host/models'
@@ -277,13 +310,17 @@ export {
   CACHE_PATH,
   PORT_PATH,
   MODELS_PATH,
+  MODEL_CANCEL_PATH,
   MODEL_DELETE_PATH,
   MODEL_DOWNLOAD_PATH,
   PROVIDERS_PATH,
   RESTART_PATH,
+  RUNTIME_INSTALL_PATH,
   SELFTEST_PATH,
   SETTINGS_PATH,
+  SETUP_PATH,
   STATE_PATH,
+  STOP_PATH,
   TRANSLATE_PATH,
   parseTranslateBody,
   readBoundedBody,
@@ -293,15 +330,36 @@ export {
 } from './host/routes'
 export {
   probePort,
+  beginLocalActivity,
+  clearCpuFallback,
   defaultLlamaServerBin,
   defaultModelPath,
   defaultOllamaBin,
+  endLocalActivity,
   ensureLocalServer,
   ensureOllamaServer,
+  findInPath,
+  idleUnloadAt,
+  isCpuFallback,
+  isManagedServerRunning,
+  lastLocalServerError,
+  markCpuFallback,
   modelLabel,
+  parseLlamaDevices,
+  probeLlamaDevices,
+  resolveExplicitLlamaBin,
+  scheduleIdleUnload,
+  stopAllLocalServers,
   stopLocalServer,
 } from './host/runtime'
-export type { EnsureResult, LaunchPlan, RuntimeDeps } from './host/runtime'
+export type {
+  AcceleratorBackend,
+  AcceleratorInfo,
+  EnsureResult,
+  LaunchHandle,
+  LaunchPlan,
+  RuntimeDeps,
+} from './host/runtime'
 export { LANGUAGES, LANGUAGE_NAMES, isKnownLanguage, languageLabel } from './host/languages'
 export type { Language } from './host/languages'
 export { DEFAULT_CACHE_LIMIT_BYTES, PersistentCache } from './host/persistent-cache'
@@ -309,8 +367,10 @@ export type { CacheStats } from './host/persistent-cache'
 export { createSessionModelProvider } from './host/session-model'
 export type { SessionModelHooks } from './host/session-model'
 export {
+  DEFAULT_IDLE_MINUTES,
   DEFAULT_LOCAL_PORT,
   DEFAULT_SETTINGS,
+  MAX_IDLE_MINUTES,
   MAX_LOCAL_PORT,
   MIN_LOCAL_PORT,
   dataDir,
